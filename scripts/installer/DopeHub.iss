@@ -84,3 +84,25 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\DopeHub.exe"; WorkingDir: "{a
 
 [Run]
 Filename: "{app}\DopeHub.exe"; Description: "{cm:LaunchProgram,DopeHub}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+{ Inno Setup's uninstaller does not close applications using files that are
+  about to be removed. Ask the running hub (including a window hidden in the
+  tray) to shut down through its own named quit event, then wait for its
+  single-instance mutex to disappear. }
+function InitializeUninstall(): Boolean;
+var
+  I, ResultCode: Integer;
+begin
+  Result := True;
+  if CheckForMutexes('Local\DopeHub.Single') and FileExists(ExpandConstant('{app}\DopeHub.exe')) then
+  begin
+    Exec(ExpandConstant('{app}\DopeHub.exe'), '--quit', ExpandConstant('{app}'), SW_HIDE, ewNoWait, ResultCode);
+    for I := 1 to 20 do
+    begin
+      Sleep(250);
+      if not CheckForMutexes('Local\DopeHub.Single') then
+        Break;
+    end;
+  end;
+end;

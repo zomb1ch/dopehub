@@ -37,6 +37,8 @@ enum UserEvent {
     TrayMenu(tray_icon::menu::MenuEvent),
     #[cfg(windows)]
     ShowWindow,
+    #[cfg(windows)]
+    QuitRequested,
 }
 
 fn main() {
@@ -54,6 +56,14 @@ fn main() {
     if args.first().is_some_and(|a| a == "--version" || a == "-V") {
         println!("DopeHub {}", env!("CARGO_PKG_VERSION"));
         return;
+    }
+
+    if args.iter().any(|a| a == "--quit") {
+        #[cfg(windows)]
+        let signaled = signal_quit_instance();
+        #[cfg(not(windows))]
+        let signaled = false;
+        std::process::exit(if signaled { 0 } else { 1 });
     }
 
     if let Some(index) = args.iter().position(|a| a == "--apply-update") {
@@ -79,10 +89,13 @@ fn main() {
 
     update::cleanup_old_executable();
     #[cfg(windows)]
-    let show_event = _single_instance.show_event;
+    let instance_events = match (_single_instance.show_event, _single_instance.quit_event) {
+        (Some(show), Some(quit)) => Some((show, quit)),
+        _ => None,
+    };
     #[cfg(not(windows))]
-    let show_event = ();
-    if let Err(error) = run_app(started_at, show_event) {
+    let instance_events = ();
+    if let Err(error) = run_app(started_at, instance_events) {
         fatal_error(&format!("DopeHub не смог запуститься.\n\n{error:#}"));
         std::process::exit(1);
     }
@@ -111,17 +124,17 @@ fn parse_update_args(args: &[String]) -> Result<(u32, PathBuf)> {
 }
 
 #[cfg(windows)]
-type ShowEvent = Option<windows_sys::Win32::Foundation::HANDLE>;
+type InstanceEvents = Option<(windows_sys::Win32::Foundation::HANDLE, windows_sys::Win32::Foundation::HANDLE)>;
 #[cfg(not(windows))]
-type ShowEvent = ();
+type InstanceEvents = ();
 
-fn run_app(started_at: Instant, show_event: ShowEvent) -> Result<()> {
+fn run_app(started_at: Instant, instance_events: InstanceEvents) -> Result<()> {
     let paths = Arc::new(AppPaths::discover()?);
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     #[cfg(windows)]
-    if let Some(event_handle) = show_event {
-        spawn_show_listener(event_handle, proxy.clone());
+    if let Some((show_handle, quit_handle)) = instance_events {
+        spawn_instance_listener(show_handle, quit_handle, proxy.clone());
     }
     let events = EventSink::new(move |event| {
         let _ = proxy.send_event(UserEvent::Hub(event));
@@ -217,6 +230,15 @@ fn run_app(started_at: Instant, show_event: ShowEvent) -> Result<()> {
             #[cfg(windows)]
             Event::UserEvent(UserEvent::ShowWindow) => {
                 show_main_window(&window);
+            }
+            #[cfg(windows)]
+            Event::UserEvent(UserEvent::QuitRequested) => {
+                let _ = tray_icon.take();
+                if let Some(view) = webview.take() {
+                    drop(view);
+                }
+                service.shutdown();
+                *control_flow = ControlFlow::Exit;
             }
             #[cfg(windows)]
             Event::UserEvent(UserEvent::TrayIcon(event)) => {
@@ -337,6 +359,7 @@ fn create_tray_icon() -> Result<tray_icon::TrayIcon> {
 struct SingleInstanceGuard {
     mutex: windows_sys::Win32::Foundation::HANDLE,
     show_event: Option<windows_sys::Win32::Foundation::HANDLE>,
+    quit_event: Option<windows_sys::Win32::Foundation::HANDLE>,
 }
 
 #[cfg(windows)]
@@ -345,6 +368,9 @@ impl Drop for SingleInstanceGuard {
         unsafe {
             windows_sys::Win32::Foundation::CloseHandle(self.mutex);
             if let Some(event) = self.show_event {
+                windows_sys::Win32::Foundation::CloseHandle(event);
+            }
+            if let Some(event) = self.quit_event {
                 windows_sys::Win32::Foundation::CloseHandle(event);
             }
         }
@@ -375,6 +401,11 @@ fn instance_event_name() -> String {
 }
 
 #[cfg(windows)]
+fn instance_quit_event_name() -> String {
+    format!("Local\\DopeHub.Quit{}", instance_suffix())
+}
+
+#[cfg(windows)]
 fn create_named_event(name: &str) -> Option<windows_sys::Win32::Foundation::HANDLE> {
     use windows_sys::Win32::System::Threading::CreateEventW;
     let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
@@ -392,6 +423,11 @@ fn create_show_event() -> Option<windows_sys::Win32::Foundation::HANDLE> {
 }
 
 #[cfg(windows)]
+fn create_quit_event() -> Option<windows_sys::Win32::Foundation::HANDLE> {
+    create_named_event(&instance_quit_event_name())
+}
+
+#[cfg(windows)]
 fn acquire_single_instance() -> Option<SingleInstanceGuard> {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
@@ -404,6 +440,7 @@ fn acquire_single_instance() -> Option<SingleInstanceGuard> {
             return Some(SingleInstanceGuard {
                 mutex: handle,
                 show_event: create_show_event(),
+                quit_event: create_quit_event(),
             });
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -413,6 +450,7 @@ fn acquire_single_instance() -> Option<SingleInstanceGuard> {
             Some(SingleInstanceGuard {
                 mutex: handle,
                 show_event: create_show_event(),
+                quit_event: create_quit_event(),
             })
         }
     }
@@ -443,18 +481,32 @@ fn signal_existing_instance() -> bool {
 }
 
 #[cfg(windows)]
-fn spawn_show_listener(handle: windows_sys::Win32::Foundation::HANDLE, proxy: tao::event_loop::EventLoopProxy<UserEvent>) {
-    use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
-    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+fn signal_quit_instance() -> bool {
+    signal_named_event(&instance_quit_event_name())
+}
 
-    let raw = handle as usize;
-    let _ = std::thread::Builder::new().name("dopehub-show".into()).spawn(move || loop {
-        let handle = raw as HANDLE;
-        let result = unsafe { WaitForSingleObject(handle, 0xFFFF_FFFF) };
-        if result != WAIT_OBJECT_0 {
+#[cfg(windows)]
+fn spawn_instance_listener(
+    show_handle: windows_sys::Win32::Foundation::HANDLE,
+    quit_handle: windows_sys::Win32::Foundation::HANDLE,
+    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+) {
+    use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::WaitForMultipleObjects;
+
+    let show_raw = show_handle as usize;
+    let quit_raw = quit_handle as usize;
+    let _ = std::thread::Builder::new().name("dopehub-instance".into()).spawn(move || loop {
+        let handles = [show_raw as HANDLE, quit_raw as HANDLE];
+        let result = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 0xFFFF_FFFF) };
+        if result == WAIT_OBJECT_0 {
+            if proxy.send_event(UserEvent::ShowWindow).is_err() {
+                break;
+            }
+        } else if result == WAIT_OBJECT_0 + 1 {
+            let _ = proxy.send_event(UserEvent::QuitRequested);
             break;
-        }
-        if proxy.send_event(UserEvent::ShowWindow).is_err() {
+        } else {
             break;
         }
     });
@@ -529,5 +581,18 @@ mod tests {
     fn tray_icon_resource_is_embedded() {
         let icon = tray_icon::Icon::from_resource(1, None);
         assert!(icon.is_ok(), "icon resource 1 is missing for the tray icon");
+    }
+
+    #[test]
+    fn quit_event_is_separate_from_the_show_event() {
+        assert_ne!(instance_event_name(), instance_quit_event_name());
+        let name = unique_event_name("quit");
+        let handle = create_named_event(&name).expect("create named event");
+        assert!(signal_named_event(&name));
+        let result = unsafe { WaitForSingleObject(handle, 2000) };
+        unsafe {
+            CloseHandle(handle);
+        }
+        assert_eq!(result, WAIT_OBJECT_0, "auto-reset quit event should wake the first instance");
     }
 }
