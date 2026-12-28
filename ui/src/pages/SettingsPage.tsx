@@ -425,8 +425,8 @@ export function SettingsPage({
           <section className="card side-card dev-side-card">
             <h3><Icon name="code" size={17} /> Разработчикам</h3>
             <p>
-              Подробное руководство: манифест, протокол JSON-RPC, настройки, панель, упаковка <code>.dhmod</code> и публикация
-              релиза на GitHub.
+              Подробное руководство: виды модулей (<code>program</code>, <code>tweak</code>, <code>driver</code>), манифест,
+              команды и UAC, упаковка <code>.dhmod</code> и публикация релиза на GitHub.
             </p>
             <button type="button" className="btn btn-primary btn-small" onClick={() => void openGuide()}>
               <BookOpen size={15} />

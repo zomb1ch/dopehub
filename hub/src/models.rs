@@ -608,6 +608,7 @@ pub fn is_compatible(manifest: &Manifest, hub_version: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
 
     fn manifest(kind: &str, extra: Value) -> Manifest {
         let mut base = serde_json::json!({
