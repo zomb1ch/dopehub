@@ -10,11 +10,19 @@
 
 ## Запуск
 
-Модуль уже встроен в DopeHub как демо. Для отдельного репозитория:
+Модуль уже встроен в DopeHub как демо. Этот репозиторий — его публичный источник для
+обновлений: релиз `v1.0.0` содержит пакет `.dhmod` и `SHA256SUMS.txt`.
+
+## Сборка релиза
 
 ```powershell
-npm run pack   # если используется корневой упаковщик DopeHub: node ../../scripts/package-module.mjs . --out dist
+npm install
+npm run pack
 ```
+
+Готовые файлы появятся в `dist/`. Новый релиз: поднимите `version` в `module.json`,
+закоммитьте, поставьте тег `v<версия>` и отправьте его на GitHub — workflow опубликует
+пакет и контрольные суммы.
 
 Исходники не требуют зависимостей: нужен только Node.js 18+.
 
@@ -22,4 +30,4 @@ npm run pack   # если используется корневой упаков
 
 `backend/index.mjs` реализует `initialize`, `ping`, `call(getPanel)`, `call(runAction)`, `shutdown`
 и обрабатывает уведомление `settingsChanged`. Полная спецификация — в
-[`docs/MODULE_GUIDE.md`](../../docs/MODULE_GUIDE.md).
+[руководстве разработчика DopeHub](https://github.com/zomb1ch/dopehub/blob/main/docs/MODULE_GUIDE.md).

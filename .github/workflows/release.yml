@@ -68,7 +68,5 @@ jobs:
             dist/DopeHub-*-portable.zip
             dist/DopeHub-*-setup.zip
             dist/SHA256SUMS.txt
-            dist/modules/*/*.dhmod
-            dist/modules/*/SHA256SUMS.txt
           generate_release_notes: true
           fail_on_unmatched_files: true

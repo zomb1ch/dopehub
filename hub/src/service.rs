@@ -1779,6 +1779,14 @@ rl.on('line', (line) => {{
 
         let events = EventSink::new(|_| {});
         let service = HubService::new(paths.clone(), events, Instant::now()).expect("service starts");
+        service
+            .save_config(ConfigPatch {
+                hub_repo: Some(String::new()),
+                catalog_repo: Some(String::new()),
+                auto_update_modules: Some(false),
+                ..ConfigPatch::default()
+            })
+            .unwrap();
 
         // First run installs both bundled demo modules without any network.
         let initial = service.bootstrap().unwrap();

@@ -11,6 +11,19 @@
 
 Действие «Обновить показатели» служит примером кнопки без полей ввода.
 
-Модуль встроен в DopeHub как демо. Для собственного репозитория упакуйте папку в `.dhmod`
-командой `node ../../scripts/package-module.mjs . --out dist` и опубликуйте GitHub Release с
-`.dhmod` и `SHA256SUMS.txt` (см. [`docs/MODULE_GUIDE.md`](../../docs/MODULE_GUIDE.md)).
+Модуль встроен в DopeHub как демо. Этот репозиторий — его публичный источник для
+обновлений: релиз `v1.0.0` содержит пакет `.dhmod` и `SHA256SUMS.txt`.
+
+## Сборка релиза
+
+```powershell
+npm install
+npm run pack
+```
+
+Готовые файлы появятся в `dist/`. Новый релиз: поднимите `version` в `module.json`,
+закоммитьте, поставьте тег `v<версия>` и отправьте его на GitHub — workflow опубликует
+пакет и контрольные суммы.
+
+Подробнее — в
+[руководстве разработчика DopeHub](https://github.com/zomb1ch/dopehub/blob/main/docs/MODULE_GUIDE.md).

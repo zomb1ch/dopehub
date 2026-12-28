@@ -187,8 +187,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            hub_repo: option_env!("DOPE_HUB_REPO").unwrap_or("").to_string(),
-            catalog_repo: option_env!("DOPE_CATALOG_REPO").unwrap_or("").to_string(),
+            hub_repo: option_env!("DOPE_HUB_REPO").unwrap_or("zomb1ch/dopehub").to_string(),
+            catalog_repo: option_env!("DOPE_CATALOG_REPO").unwrap_or("zomb1ch/dopehub-catalog").to_string(),
             catalog_branch: default_branch(),
             auto_check_updates: true,
             check_interval_hours: default_interval(),

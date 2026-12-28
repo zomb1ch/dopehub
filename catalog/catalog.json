@@ -11,8 +11,8 @@
       "category": "Продуктивность",
       "icon": "notebook-pen",
       "accent": "#F6B44B",
-      "repo": "",
-      "homepage": ""
+      "repo": "zomb1ch/dopehub-notes",
+      "homepage": "https://github.com/zomb1ch/dopehub-notes"
     },
     {
       "id": "com.dopehub.pulse",
@@ -24,8 +24,8 @@
       "category": "Система",
       "icon": "activity",
       "accent": "#55D6F2",
-      "repo": "",
-      "homepage": ""
+      "repo": "zomb1ch/dopehub-pulse",
+      "homepage": "https://github.com/zomb1ch/dopehub-pulse"
     }
   ]
 }
