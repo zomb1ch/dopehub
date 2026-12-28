@@ -37,6 +37,14 @@ fn main() {
     let started_at = Instant::now();
     let args: Vec<String> = env::args().skip(1).collect();
 
+    if let Some(index) = args.iter().position(|a| a == "--run-elevated") {
+        let Some(request) = args.get(index + 1) else {
+            eprintln!("--run-elevated requires a request file path");
+            std::process::exit(2);
+        };
+        std::process::exit(runtime::run_elevated_helper(std::path::Path::new(request)));
+    }
+
     if args.first().is_some_and(|a| a == "--version" || a == "-V") {
         println!("DopeHub {}", env!("CARGO_PKG_VERSION"));
         return;
@@ -152,7 +160,7 @@ fn run_app(started_at: Instant) -> Result<()> {
                 *control_flow = ControlFlow::Exit;
             }
             Event::UserEvent(UserEvent::Hub(event)) => match event {
-                UiEvent::Response { .. } | UiEvent::Refresh | UiEvent::Toast { .. } | UiEvent::PanelInvalidate { .. } => {
+                UiEvent::Response { .. } | UiEvent::Refresh | UiEvent::Toast { .. } => {
                     if let Some(view) = webview.as_ref() {
                         if let Ok(json) = serde_json::to_string(&event) {
                             let script = format!("window.__hubEvent && window.__hubEvent({json});");

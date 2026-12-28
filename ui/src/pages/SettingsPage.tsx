@@ -20,18 +20,9 @@ import { Notice, SectionHeading, Spinner, Switch } from "../components/ui";
 import { formatDateTime, relativeTime } from "../utils";
 
 type ToastFn = (level: "info" | "success" | "warning" | "error", title: string, body?: string) => void;
-type AutoKey = "autoCheckUpdates" | "autoUpdateModules" | "autoUpdateHub" | "checkIntervalHours" | "runtimeIdleMinutes";
+type AutoKey = "autoCheckUpdates" | "autoUpdateModules" | "autoUpdateHub" | "checkIntervalHours";
 
 const INTERVAL_OPTIONS = [1, 3, 6, 12, 24, 48];
-const IDLE_OPTIONS: Array<{ value: number; label: string }> = [
-  { value: 1, label: "Через 1 минуту" },
-  { value: 5, label: "Через 5 минут" },
-  { value: 10, label: "Через 10 минут" },
-  { value: 30, label: "Через 30 минут" },
-  { value: 60, label: "Через 1 час" },
-  { value: 0, label: "Не останавливать" },
-];
-
 export function SettingsPage({
   state,
   catalogBusy,
@@ -68,7 +59,7 @@ export function SettingsPage({
 
   useEffect(() => {
     setPending({});
-  }, [config.autoCheckUpdates, config.autoUpdateModules, config.autoUpdateHub, config.checkIntervalHours, config.runtimeIdleMinutes]);
+  }, [config.autoCheckUpdates, config.autoUpdateModules, config.autoUpdateHub, config.checkIntervalHours]);
 
   const markDirty = () => {
     dirtyRef.current = true;
@@ -151,9 +142,6 @@ export function SettingsPage({
   const intervalOptions = INTERVAL_OPTIONS.includes(config.checkIntervalHours)
     ? INTERVAL_OPTIONS
     : [...INTERVAL_OPTIONS, config.checkIntervalHours].sort((a, b) => a - b);
-  const idleOptions = IDLE_OPTIONS.some((option) => option.value === config.runtimeIdleMinutes)
-    ? IDLE_OPTIONS
-    : [...IDLE_OPTIONS, { value: config.runtimeIdleMinutes, label: `${config.runtimeIdleMinutes} мин` }];
   const githubConfigured = Boolean(config.hubRepo || config.catalogRepo);
 
   return (
@@ -382,46 +370,32 @@ export function SettingsPage({
                 <Icon name="zap" size={20} />
               </div>
               <div>
-                <h2>Производительность</h2>
-                <p>Модули запускаются лениво — при первом открытии панели или выполнении действия.</p>
-              </div>
-            </div>
-            <div className="setting-rows">
-              <div className="setting-row">
-                <div className="setting-copy">
-                  <strong>Останавливать модули после простоя</strong>
-                  <span>Неактивные процессы закрываются и освобождают память. При следующем обращении модуль запустится снова.</span>
-                </div>
-                <div className="select-wrap compact-select">
-                  <select
-                    value={Number(valueFor("runtimeIdleMinutes"))}
-                    aria-label="Тайм-аут простоя модулей"
-                    onChange={(event) => void saveAuto({ runtimeIdleMinutes: Number(event.target.value) })}
-                  >
-                    {idleOptions.map((option) => (
-                      <option key={option.value} value={option.value}>
-                        {option.label}
-                      </option>
-                    ))}
-                  </select>
-                  <ChevronDown size={15} />
-                </div>
+                <h2>Как работают модули</h2>
+                <p>Хаб — лёгкий менеджер: он не запускает модули при старте и не держит фоновую службу.</p>
               </div>
             </div>
             <div className="perf-facts">
               <div>
-                <Spinner size={14} />
-                <span>Ленивый запуск</span>
+                <Check size={14} />
+                <span>Программы запускаются по кнопке</span>
               </div>
               <div>
                 <Check size={14} />
-                <span>Интерфейс встроен в бинарник</span>
+                <span>Твики применяются и отменяются</span>
+              </div>
+              <div>
+                <Check size={14} />
+                <span>Драйверы устанавливаются через UAC</span>
               </div>
               <div>
                 <Check size={14} />
                 <span>Без Electron и фоновых служб</span>
               </div>
             </div>
+            <p className="card-muted-text">
+              Модули — самостоятельные программы, драйверы и твики Windows. Их настройки находятся в них самих; хаб хранит
+              только файлы модуля, журнал и папку данных, которую модуль использует по своему усмотрению.
+            </p>
           </section>
         </div>
 
@@ -443,7 +417,8 @@ export function SettingsPage({
               </button>
             </div>
             <p className="side-note">
-              Настройки модулей, их данные и журналы лежат отдельно от установленных пакетов, поэтому переживают обновления.
+              Файлы модулей, их данные и журналы лежат отдельно, поэтому обновление пакета не затирает данные, созданные
+              модулем.
             </p>
           </section>
 

@@ -1,13 +1,13 @@
 use crate::models::{parse_manifest, CatalogEntry, Manifest};
 
-const NOTES_MANIFEST: &str = include_str!("../../modules/notes/module.json");
-const PULSE_MANIFEST: &str = include_str!("../../modules/pulse/module.json");
+const CLOCK_MANIFEST: &str = include_str!("../../modules/clock/module.json");
+const EXTENSIONS_MANIFEST: &str = include_str!("../../modules/extensions/module.json");
 
-const NOTES_PACKAGE: &[u8] = include_bytes!("../bundled/notes.dhmod");
-const PULSE_PACKAGE: &[u8] = include_bytes!("../bundled/pulse.dhmod");
+const CLOCK_PACKAGE: &[u8] = include_bytes!("../bundled/clock.dhmod");
+const EXTENSIONS_PACKAGE: &[u8] = include_bytes!("../bundled/extensions.dhmod");
 
 pub fn builtin_manifests() -> Vec<Manifest> {
-    [NOTES_MANIFEST, PULSE_MANIFEST]
+    [CLOCK_MANIFEST, EXTENSIONS_MANIFEST]
         .iter()
         .filter_map(|text| parse_manifest(text).ok())
         .collect()
@@ -18,6 +18,8 @@ pub fn entry_from_manifest(manifest: &Manifest) -> CatalogEntry {
         id: manifest.id.clone(),
         name: manifest.name.clone(),
         version: Some(manifest.version.clone()),
+        kind: Some(manifest.kind.clone()),
+        elevated: Some(manifest.uses_elevation()),
         summary: manifest.summary.clone(),
         description: manifest.description.clone(),
         author: manifest.author.clone(),
@@ -35,8 +37,8 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
 
 pub fn bundled_bytes(id: &str) -> Option<&'static [u8]> {
     match id {
-        "com.dopehub.notes" => Some(NOTES_PACKAGE),
-        "com.dopehub.pulse" => Some(PULSE_PACKAGE),
+        "com.dopehub.clock" => Some(CLOCK_PACKAGE),
+        "com.dopehub.file-extensions" => Some(EXTENSIONS_PACKAGE),
         _ => None,
     }
 }

@@ -1,20 +1,7 @@
-import { type ButtonHTMLAttributes, type CSSProperties, type ReactNode, useEffect, useRef, useState } from "react";
-import type { FieldDef, JsonValue, ToastItem } from "../types";
-import {
-  Check,
-  ChevronRight,
-  CircleAlert,
-  CircleCheck,
-  Eye,
-  EyeOff,
-  Icon,
-  Info,
-  LoaderCircle,
-  Plus,
-  TriangleAlert,
-  X,
-} from "../icons";
-import { accentStyle, fieldDefault, hexToRgba } from "../utils";
+import { type CSSProperties, type ReactNode, useEffect, useRef, useState } from "react";
+import type { ModuleKind, ModuleStatus, ToastItem } from "../types";
+import { Icon, LoaderCircle, X } from "../icons";
+import { accentStyle, statusLabel } from "../utils";
 
 export function Spinner({ size = 16 }: { size?: number }) {
   return <LoaderCircle size={size} className="spin" aria-hidden="true" />;
@@ -155,12 +142,7 @@ export function ConfirmModal({
           <button type="button" className="btn btn-secondary" onClick={onCancel} disabled={busy}>
             {cancelLabel}
           </button>
-          <button
-            type="button"
-            className={`btn ${danger ? "btn-danger" : "btn-primary"}`}
-            onClick={onConfirm}
-            disabled={busy}
-          >
+          <button type="button" className={`btn ${danger ? "btn-danger" : "btn-primary"}`} onClick={onConfirm} disabled={busy}>
             {busy ? <Spinner size={15} /> : null}
             {confirmLabel}
           </button>
@@ -245,238 +227,6 @@ export function IconTile({
   );
 }
 
-export function SettingControl({
-  field,
-  value,
-  onChange,
-  onCommit,
-  disabled,
-}: {
-  field: FieldDef;
-  value: JsonValue | undefined;
-  onChange: (value: JsonValue) => void;
-  onCommit?: (value: JsonValue) => void;
-  disabled?: boolean;
-}) {
-  const effective = value === undefined ? fieldDefault(field) : value;
-  const [draft, setDraft] = useState<string>(() => (typeof effective === "string" || typeof effective === "number" ? String(effective) : ""));
-  const [focused, setFocused] = useState(false);
-  const [revealed, setRevealed] = useState(false);
-
-  useEffect(() => {
-    if (!focused && (field.type === "text" || field.type === "textarea" || field.type === "password" || field.type === "number")) {
-      setDraft(typeof effective === "string" || typeof effective === "number" ? String(effective) : "");
-    }
-  }, [effective, field.type, focused]);
-
-  if (field.type === "toggle") {
-    return (
-      <Switch
-        checked={Boolean(effective)}
-        disabled={disabled}
-        label={field.label}
-        onChange={(next) => {
-          onChange(next);
-          onCommit?.(next);
-        }}
-      />
-    );
-  }
-
-  if (field.type === "select") {
-    const current = typeof effective === "string" ? effective : "";
-    return (
-      <div className="select-wrap">
-        <select
-          value={current}
-          disabled={disabled}
-          aria-label={field.label}
-          onChange={(event) => {
-            onChange(event.target.value);
-            onCommit?.(event.target.value);
-          }}
-        >
-          {(field.options ?? []).map((option) => (
-            <option key={option.value} value={option.value}>
-              {option.label}
-            </option>
-          ))}
-        </select>
-        <Icon name="chevron-down" size={15} />
-      </div>
-    );
-  }
-
-  if (field.type === "range") {
-    const current = typeof effective === "number" ? effective : Number(field.min ?? 0);
-    return (
-      <div className="range-control">
-        <input
-          type="range"
-          aria-label={field.label}
-          min={field.min ?? 0}
-          max={field.max ?? 100}
-          step={field.step ?? 1}
-          value={current}
-          disabled={disabled}
-          onChange={(event) => {
-            const next = Number(event.target.value);
-            onChange(next);
-            onCommit?.(next);
-          }}
-          style={{
-            ["--range-progress" as string]: `${(((current - (field.min ?? 0)) / ((field.max ?? 100) - (field.min ?? 0))) * 100).toFixed(1)}%`,
-          }}
-        />
-        <span className="range-value">
-          {current}
-          {field.unit ? ` ${field.unit}` : ""}
-        </span>
-      </div>
-    );
-  }
-
-  if (field.type === "color") {
-    const current = typeof effective === "string" && /^#[0-9a-fA-F]{6}$/.test(effective) ? effective : "#C8F560";
-    return (
-      <div className="color-control">
-        <input
-          type="color"
-          aria-label={field.label}
-          value={current}
-          disabled={disabled}
-          onChange={(event) => {
-            onChange(event.target.value);
-            onCommit?.(event.target.value);
-          }}
-        />
-        <code>{current.toUpperCase()}</code>
-      </div>
-    );
-  }
-
-  const commitDraft = () => {
-    setFocused(false);
-    if (field.type === "number") {
-      const parsed = draft.trim() === "" ? null : Number(draft);
-      onCommit?.(parsed !== null && Number.isFinite(parsed) ? parsed : null);
-    } else {
-      onCommit?.(draft);
-    }
-  };
-
-  const handleDraft = (raw: string) => {
-    setDraft(raw);
-    if (field.type === "number") {
-      if (raw.trim() === "") {
-        onChange(null);
-      } else {
-        const parsed = Number(raw);
-        onChange(Number.isFinite(parsed) ? parsed : null);
-      }
-    } else {
-      onChange(raw);
-    }
-  };
-
-  if (field.type === "textarea") {
-    return (
-      <textarea
-        className="input textarea"
-        aria-label={field.label}
-        placeholder={field.placeholder ?? undefined}
-        rows={field.rows ?? 4}
-        maxLength={field.maxLength ?? undefined}
-        value={draft}
-        disabled={disabled}
-        onFocus={() => setFocused(true)}
-        onBlur={commitDraft}
-        onChange={(event) => handleDraft(event.target.value)}
-        onKeyDown={(event) => {
-          if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
-            event.currentTarget.blur();
-          }
-        }}
-      />
-    );
-  }
-
-  const inputType = field.type === "password" ? (revealed ? "text" : "password") : field.type === "number" ? "number" : "text";
-  const input = (
-    <input
-      className="input"
-      type={inputType}
-      aria-label={field.label}
-      placeholder={field.placeholder ?? undefined}
-      maxLength={field.type === "password" ? field.maxLength ?? 1024 : field.maxLength ?? undefined}
-      min={field.min ?? undefined}
-      max={field.max ?? undefined}
-      step={field.step ?? (field.type === "number" ? "any" : undefined)}
-      value={draft}
-      disabled={disabled}
-      autoComplete="off"
-      spellCheck={field.type !== "password"}
-      onFocus={() => setFocused(true)}
-      onBlur={commitDraft}
-      onChange={(event) => handleDraft(event.target.value)}
-      onKeyDown={(event) => {
-        if (event.key === "Enter") {
-          event.preventDefault();
-          event.currentTarget.blur();
-        }
-      }}
-    />
-  );
-  if (field.type === "password") {
-    return (
-      <div className="input-affix-wrap">
-        {input}
-        <button
-          type="button"
-          className="input-affix-button"
-          aria-label={revealed ? "Скрыть значение" : "Показать значение"}
-          onClick={() => setRevealed((value) => !value)}
-          tabIndex={-1}
-        >
-          {revealed ? <EyeOff size={16} /> : <Eye size={16} />}
-        </button>
-      </div>
-    );
-  }
-  if (field.unit) {
-    return (
-      <div className="input-affix-wrap">
-        {input}
-        <span className="input-unit">{field.unit}</span>
-      </div>
-    );
-  }
-  return input;
-}
-
-export function FieldRow({
-  field,
-  children,
-  stacked,
-}: {
-  field: FieldDef;
-  children: ReactNode;
-  stacked?: boolean;
-}) {
-  return (
-    <div className={`field-row ${stacked || field.type === "textarea" ? "is-stacked" : ""} ${field.type === "toggle" ? "is-toggle" : ""}`}>
-      <div className="field-copy">
-        <label>
-          {field.label}
-          {field.required ? <span className="required-mark"> *</span> : null}
-        </label>
-        {field.description ? <p>{field.description}</p> : null}
-      </div>
-      <div className="field-control">{children}</div>
-    </div>
-  );
-}
-
 export function Notice({
   tone = "info",
   title,
@@ -502,15 +252,7 @@ export function Notice({
   );
 }
 
-export function SectionHeading({
-  title,
-  subtitle,
-  action,
-}: {
-  title: string;
-  subtitle?: string;
-  action?: ReactNode;
-}) {
+export function SectionHeading({ title, subtitle, action }: { title: string; subtitle?: string; action?: ReactNode }) {
   return (
     <div className="section-heading">
       <div>
@@ -522,7 +264,7 @@ export function SectionHeading({
   );
 }
 
-export function StatusPill({ module }: { module: { status: string; updateAvailable?: boolean; latestVersion?: string | null } }) {
+export function StatusPill({ module }: { module: { status: ModuleStatus; kind: ModuleKind; updateAvailable?: boolean; latestVersion?: string | null } }) {
   if (module.updateAvailable) {
     return (
       <span className="status-pill status-pill-update">
@@ -531,18 +273,21 @@ export function StatusPill({ module }: { module: { status: string; updateAvailab
       </span>
     );
   }
-  const labels: Record<string, string> = {
-    notInstalled: "Не установлен",
-    disabled: "Отключён",
-    idle: "Готов к запуску",
-    running: "Работает",
-    error: "Ошибка запуска",
-    incompatible: "Нужно обновить хаб",
-  };
   return (
     <span className={`status-pill status-pill-${module.status}`}>
       <span className={`status-dot status-${module.status}`} />
-      {labels[module.status] ?? module.status}
+      {statusLabel(module)}
+    </span>
+  );
+}
+
+export function KindChip({ kind }: { kind: ModuleKind }) {
+  const labels: Record<ModuleKind, string> = { program: "Программа", tweak: "Твик Windows", driver: "Драйвер" };
+  const icons: Record<ModuleKind, string> = { program: "app-window", tweak: "sliders", driver: "cpu" };
+  return (
+    <span className={`kind-chip kind-chip-${kind}`}>
+      <Icon name={icons[kind]} size={12} />
+      {labels[kind]}
     </span>
   );
 }
@@ -562,21 +307,3 @@ export function ExpandableText({ text, lines = 3 }: { text: string; lines?: numb
     </div>
   );
 }
-
-export function DangerButton(props: ButtonHTMLAttributes<HTMLButtonElement>) {
-  return <button {...props} className={`btn btn-danger ${props.className ?? ""}`} />;
-}
-
-export function PrimaryButton(props: ButtonHTMLAttributes<HTMLButtonElement>) {
-  return <button {...props} className={`btn btn-primary ${props.className ?? ""}`} />;
-}
-
-export function SecondaryButton(props: ButtonHTMLAttributes<HTMLButtonElement>) {
-  return <button {...props} className={`btn btn-secondary ${props.className ?? ""}`} />;
-}
-
-export function GhostButton(props: ButtonHTMLAttributes<HTMLButtonElement>) {
-  return <button {...props} className={`btn btn-ghost ${props.className ?? ""}`} />;
-}
-
-export { CircleAlert, CircleCheck, Plus, ChevronRight, hexToRgba };

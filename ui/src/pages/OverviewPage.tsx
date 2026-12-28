@@ -52,7 +52,7 @@ export function OverviewPage({
         <div>
           <span className="eyebrow">Центр управления</span>
           <h1>{greeting()}</h1>
-          <p className="page-subtitle">Все ваши проекты в одном лёгком хабе. Включайте нужное, остальное — по требованию.</p>
+          <p className="page-subtitle">Отдельные программы, драйверы и твики Windows — в одном каталоге с автообновлением из GitHub.</p>
         </div>
         <div className="page-head-actions">
           <button type="button" className="btn btn-secondary" onClick={onCheckUpdates} disabled={checking}>
@@ -87,16 +87,16 @@ export function OverviewPage({
         <div className="hero-copy">
           <span className="hero-kicker">
             <Sparkles size={13} />
-            Единая экосистема
+            Единый каталог внешних модулей
           </span>
           <h2>
             Один хаб.
             <br />
-            <span>Все ваши проекты.</span>
+            <span>Все ваши инструменты.</span>
           </h2>
           <p>
-            Модули устанавливаются из GitHub Releases, живут по единым правилам дизайна и запускаются только тогда, когда
-            они действительно нужны.
+            Программы, драйверы устройств и твики Windows устанавливаются из GitHub Releases. Хаб запускает программы,
+            применяет и отменяет изменения, следит за обновлениями — а модули остаются самостоятельными.
           </p>
           <div className="hero-actions">
             <button type="button" className="btn btn-primary btn-hero" onClick={() => onNavigate({ name: "modules" })}>
@@ -198,7 +198,7 @@ export function OverviewPage({
 
       <SectionHeading
         title="Ваши модули"
-        subtitle="Установленные проекты и то, что можно добавить прямо сейчас."
+        subtitle="Установленные программы, твики и драйверы, а также то, что можно добавить из каталога."
         action={
           <button type="button" className="text-link" onClick={() => onNavigate({ name: "modules" })}>
             Все модули
@@ -305,8 +305,8 @@ export function OverviewPage({
           </div>
           <h3>Ваш проект — новый модуль</h3>
           <p>
-            Опишите настройки и действия в <code>module.json</code>, подключите backend по JSON-RPC и опубликуйте релиз на
-            GitHub. Интерфейс хаб соберёт сам — в едином стиле.
+            Опишите тип модуля и команды запуска, применения или установки в <code>module.json</code>, упакуйте{" "}
+            <code>.dhmod</code> и опубликуйте GitHub Release. Хаб возьмёт на себя доставку, проверку SHA-256 и обновления.
           </p>
           <div className="dev-steps">
             <span>module.json</span>
@@ -325,7 +325,7 @@ export function OverviewPage({
       <div className="overview-footnote">
         <BrandMark size={15} />
         <span>
-          DopeHub {state.app.version} · {state.app.platform} · единый дизайн, ленивый запуск модулей
+          DopeHub {state.app.version} · {state.app.platform} · единый каталог, автообновления и проверка SHA-256
         </span>
       </div>
     </div>

@@ -102,7 +102,7 @@ export function ModulesPage({
         <div>
           <span className="eyebrow">Каталог</span>
           <h1>Модули</h1>
-          <p className="page-subtitle">Устанавливайте проекты из GitHub Releases, включайте и отключайте их в один клик.</p>
+          <p className="page-subtitle">Отдельные программы, драйверы устройств и твики Windows. Устанавливайте и обновляйте их из GitHub Releases.</p>
         </div>
         <div className="page-head-actions">
           <button type="button" className="btn btn-secondary" onClick={() => void onRefreshCatalog()} disabled={catalogBusy}>
@@ -239,7 +239,7 @@ export function ModulesPage({
             </span>
             <span className="modules-result-hint">
               <Info size={14} />
-              Модули запускаются по требованию и останавливаются после простоя
+              Модули — самостоятельные программы, драйверы и скрипты кастомизации Windows
             </span>
           </div>
           <div className="module-grid">
@@ -305,10 +305,10 @@ export function ModulesPage({
               {repoError}
             </p>
           ) : null}
-          <Notice tone="warning" title="Модули выполняются с правами вашего пользователя">
-            Устанавливайте только проекты, которым доверяете. В последнем релизе должен быть пакет <code>.dhmod</code> и файл{" "}
-            <code>SHA256SUMS.txt</code>. Если модуль с таким <code>id</code> уже установлен, он будет обновлён с сохранением
-            настроек.
+          <Notice tone="warning" title="Модули — это внешние программы, драйверы и твики Windows">
+            Устанавливайте только проекты, которым доверяете. После установки модуль запускается, применяет изменения или
+            устанавливает драйвер отдельно — драйверы и некоторые действия запросят права администратора (UAC). В релизе
+            должны быть пакет <code>.dhmod</code> и файл <code>SHA256SUMS.txt</code>.
           </Notice>
         </Modal>
       ) : null}

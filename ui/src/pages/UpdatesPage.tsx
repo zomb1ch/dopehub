@@ -93,7 +93,7 @@ export function UpdatesPage({
         <div>
           <span className="eyebrow">Центр обновлений</span>
           <h1>Обновления</h1>
-          <p className="page-subtitle">Хаб и модули обновляются из GitHub Releases. Перед установкой проверяется SHA-256.</p>
+          <p className="page-subtitle">Хаб и внешние модули обновляются из GitHub Releases. Перед установкой проверяется SHA-256.</p>
         </div>
         <div className="page-head-actions">
           <button type="button" className="btn btn-secondary" onClick={onCheckUpdates} disabled={checking}>
@@ -305,7 +305,7 @@ export function UpdatesPage({
           <div className="inline-setting">
             <div>
               <strong>Автоматически обновлять модули</strong>
-              <span>Устанавливать новые версии установленных модулей при проверке обновлений</span>
+              <span>Программы и неактивные твики/драйверы обновляются автоматически. Активные твики и драйверы — только вручную, чтобы не менять систему без вашего участия.</span>
             </div>
             <Switch
               checked={state.config.autoUpdateModules}
@@ -320,7 +320,7 @@ export function UpdatesPage({
         title="Обновления модулей"
         subtitle={
           moduleUpdates.length > 0
-            ? `Доступно ${moduleUpdates.length} ${pluralUpdates(moduleUpdates.length)}. Настройки и данные сохранятся.`
+            ? `Доступно ${moduleUpdates.length} ${pluralUpdates(moduleUpdates.length)}. Применённые твики и драйверы после обновления нужно применить заново.`
             : "Здесь появятся новые версии установленных модулей."
         }
         action={

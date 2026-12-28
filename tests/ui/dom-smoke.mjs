@@ -1,6 +1,5 @@
-// DOM-level smoke test of the compiled single-file UI.
-// jsdom has no layout engine, so this verifies runtime rendering, navigation
-// and React state flows rather than pixels.
+// DOM-level smoke test of the compiled single-file hub UI (jsdom, no pixel layout).
+// It drives the real React bundle with an in-memory IPC mock for external modules.
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
@@ -18,8 +17,8 @@ const scriptEnd = html.indexOf("</script>", scriptOpenEnd);
 const appScript = html.slice(scriptOpenEnd, scriptEnd);
 
 const readManifest = (name) => JSON.parse(fs.readFileSync(path.join(root, "modules", name, "module.json"), "utf8"));
-const notesManifest = readManifest("notes");
-const pulseManifest = readManifest("pulse");
+const clockManifest = readManifest("clock");
+const extensionsManifest = readManifest("extensions");
 
 const virtualConsole = new VirtualConsole();
 const jsErrors = [];
@@ -43,14 +42,13 @@ w.ResizeObserver = class {
 };
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
-const defaultsFor = (manifest) => Object.fromEntries((manifest.settings || []).map((field) => [field.key, field.default]));
 
-function makeModule(manifest, overrides = {}) {
-  const installed = overrides.installed ?? true;
+function makeModule(manifest) {
   return {
     id: manifest.id,
     name: manifest.name,
-    installedVersion: installed ? manifest.version : null,
+    kind: manifest.kind,
+    installedVersion: manifest.version,
     latestVersion: manifest.version,
     summary: manifest.summary,
     description: manifest.description,
@@ -58,195 +56,98 @@ function makeModule(manifest, overrides = {}) {
     category: manifest.category,
     icon: manifest.icon,
     accent: manifest.accent,
-    repo: "",
+    repo: manifest.repo,
     homepage: manifest.homepage,
-    installed,
+    installed: true,
     bundledAvailable: true,
-    enabled: installed,
+    enabled: manifest.kind === "program",
     compatible: true,
     updateAvailable: false,
-    status: installed ? "idle" : "notInstalled",
-    runtime: { process: "stopped", pid: null, startedAt: null, lastError: null },
-    settingsSchema: manifest.settings || [],
-    actions: manifest.actions || [],
-    settings: defaultsFor(manifest),
+    elevated: manifest.kind === "driver",
+    status: "installed",
+    runtime: { process: "stopped", pid: null, startedAt: null },
+    lastError: null,
     permissions: manifest.permissions || [],
     timeoutMs: manifest.timeoutMs,
-    installedAt: installed ? new Date().toISOString() : null,
+    installedAt: new Date().toISOString(),
     source: "bundled",
-    ...overrides,
   };
 }
 
 const state = {
-  app: { name: "DopeHub", version: "0.1.0", dataDir: "C:\\Users\\demo\\AppData\\Local\\DopeHub", logsDir: "C:\\Users\\demo\\AppData\\Local\\DopeHub\\logs", startupMs: 46, platform: "windows x86_64" },
+  app: { name: "DopeHub", version: "0.2.0", dataDir: "C:\\Users\\demo\\AppData\\Local\\DopeHub", logsDir: "C:\\Users\\demo\\AppData\\Local\\DopeHub\\logs", startupMs: 42, platform: "windows x86_64" },
   config: {
-    hubRepo: "",
-    catalogRepo: "",
+    hubRepo: "zomb1ch/dopehub",
+    catalogRepo: "zomb1ch/dopehub-catalog",
     catalogBranch: "main",
     autoCheckUpdates: true,
     checkIntervalHours: 6,
     autoUpdateHub: false,
     autoUpdateModules: true,
-    runtimeIdleMinutes: 10,
     githubToken: "",
     seededDemos: true,
-    enabled: { "com.dopehub.notes": true, "com.dopehub.pulse": true },
-    moduleSettings: {},
+    enabled: { "com.dopehub.clock": true, "com.dopehub.file-extensions": false },
     repoOverrides: {},
     lastUpdateCheck: null,
   },
   githubTokenSet: false,
-  modules: [makeModule(notesManifest), makeModule(pulseManifest)],
-  hubUpdate: {
-    configured: false,
-    currentVersion: "0.1.0",
-    latestVersion: null,
-    available: false,
-    notes: null,
-    publishedAt: null,
-    assetName: null,
-    size: null,
-    state: "disabled",
-    error: null,
-    checkedAt: null,
-  },
+  modules: [makeModule(clockManifest), makeModule(extensionsManifest)],
+  hubUpdate: { configured: true, currentVersion: "0.2.0", latestVersion: null, available: false, notes: null, publishedAt: null, assetName: null, size: null, state: "idle", error: null, checkedAt: null },
   catalog: { source: "builtin", fetchedAt: null, error: null, remoteCount: 0 },
   updateChecking: false,
   lastUpdateCheck: null,
 };
-const noteItems = [];
-
-function emit(event) {
-  w.__hubEvent?.(event);
-}
-
-function refresh() {
-  setTimeout(() => emit({ type: "refresh" }), 8);
-}
-
-function panelForNotes() {
-  const mod = state.modules.find((m) => m.id === "com.dopehub.notes");
-  const settings = mod.settings;
-  const pinned = noteItems.filter((note) => note.pinned).length;
-  const items = noteItems.slice(0, settings.max_preview).map((note) => ({
-    title: note.text,
-    subtitle: "28 дек. 2026 г., 14:00",
-    badge: note.pinned ? "Закреплено" : undefined,
-  }));
-  return {
-    blocks: [
-      {
-        type: "stats",
-        items: [
-          { label: "Всего заметок", value: String(noteItems.length) },
-          { label: "Закреплено", value: String(pinned) },
-          { label: "Порядок", value: settings.sort_order === "oldest" ? "Старые" : "Новые" },
-        ],
-      },
-      ...(settings.show_preview === false
-        ? [{ type: "callout", tone: "info", title: "Предпросмотр скрыт", text: "Список заметок отключён в настройках." }]
-        : [{ type: "list", title: "Последние заметки", empty: "Пока нет ни одной заметки. Нажмите «Добавить заметку», чтобы создать первую.", items }]),
-    ],
-  };
-}
-
-function panelForPulse() {
-  return {
-    blocks: [
-      {
-        type: "stats",
-        items: [
-          { label: "Загрузка CPU", value: "17%", hint: "16 логических ядер" },
-          { label: "Занято памяти", value: "58%", hint: "18,6 ГБ из 32,0 ГБ" },
-          { label: "Аптайм", value: "1 д 4 ч", hint: "с момента загрузки системы" },
-        ],
-      },
-      {
-        type: "callout",
-        tone: "info",
-        title: "Краткий режим",
-        text: "Список ядер и сведения о платформе скрыты.",
-      },
-    ],
-  };
-}
+const moduleById = (id) => state.modules.find((module) => module.id === id);
+const emit = (event) => w.__hubEvent?.(event);
+const refresh = () => setTimeout(() => emit({ type: "refresh" }), 8);
 
 async function handleCommand(request) {
   const { cmd, args = {} } = request;
   const ok = (data) => ({ ok: true, data, error: null });
   const fail = (error) => ({ ok: false, data: null, error });
-  const moduleById = (id) => state.modules.find((m) => m.id === id);
   switch (cmd) {
     case "bootstrap":
       return ok(clone(state));
     case "window":
+    case "openModuleLog":
+    case "openModuleData":
+    case "openModuleFolder":
+    case "openLogsFolder":
+    case "openDataFolder":
+    case "openExternal":
+    case "openGuide":
       return ok(null);
-    case "setModuleEnabled": {
-      const mod = moduleById(args.id);
-      mod.enabled = args.enabled;
-      mod.status = args.enabled ? "idle" : "disabled";
-      state.config.enabled[args.id] = args.enabled;
+    case "startModule": {
+      const module = moduleById(args.id);
+      if (!module || module.kind !== "program") return fail("Запускать можно только программы");
+      if (!module.enabled) return fail("Модуль отключён");
+      module.status = "running";
+      module.runtime = { process: "running", pid: 4242, startedAt: new Date().toISOString() };
       refresh();
-      return ok(`Модуль «${mod.name}» ${args.enabled ? "включён" : "отключён"}`);
-    }
-    case "modulePanel": {
-      const mod = moduleById(args.id);
-      if (!mod || !mod.installed) return fail("Модуль не установлен");
-      if (!mod.enabled) return fail("Модуль отключён. Включите его, чтобы загрузить панель.");
-      if (mod.status !== "running") {
-        mod.status = "running";
-        mod.runtime = { process: "running", pid: 4242, startedAt: new Date().toISOString(), lastError: null };
-        refresh();
-      }
-      return ok(args.id === "com.dopehub.notes" ? panelForNotes() : panelForPulse());
-    }
-    case "runModuleAction": {
-      const mod = moduleById(args.id);
-      if (args.actionId === "add_note") {
-        const text = String(args.inputs?.text ?? "").trim();
-        if (!text) return fail("Текст заметки не может быть пустым.");
-        noteItems.unshift({ text, pinned: Boolean(mod.settings.default_pinned) });
-        refresh();
-        return ok({ message: "Заметка добавлена", panel: panelForNotes(), panelError: null });
-      }
-      if (args.actionId === "clear_notes") {
-        const count = noteItems.length;
-        noteItems.length = 0;
-        refresh();
-        return ok({ message: `Удалено заметок: ${count}`, panel: panelForNotes(), panelError: null });
-      }
-      if (args.actionId === "refresh") {
-        refresh();
-        return ok({ message: "Показатели обновлены", panel: panelForPulse(), panelError: null });
-      }
-      return fail("Неизвестное действие");
-    }
-    case "saveModuleSetting": {
-      const mod = moduleById(args.id);
-      mod.settings[args.key] = args.value;
-      refresh();
-      return ok("Сохранено");
-    }
-    case "resetModuleSettings": {
-      const mod = moduleById(args.id);
-      mod.settings = defaultsFor(mod.id === "com.dopehub.notes" ? notesManifest : pulseManifest);
-      refresh();
-      return ok("Настройки сброшены");
+      return ok("Программа запущена (PID 4242)");
     }
     case "stopModule": {
-      const mod = moduleById(args.id);
-      mod.status = "idle";
-      mod.runtime = { process: "stopped", pid: null, startedAt: null, lastError: null };
+      const module = moduleById(args.id);
+      if (!module) return fail("Модуль не установлен");
+      module.status = module.kind === "program" ? "installed" : module.status;
+      module.runtime = { process: "stopped", pid: null, startedAt: null };
       refresh();
       return ok("Модуль остановлен");
     }
-    case "startModule": {
-      const mod = moduleById(args.id);
-      mod.status = "running";
-      mod.runtime = { process: "running", pid: 4243, startedAt: new Date().toISOString(), lastError: null };
+    case "setModuleEnabled": {
+      const module = moduleById(args.id);
+      if (!module) return fail("Модуль не установлен");
+      module.enabled = Boolean(args.enabled);
+      if (module.kind === "program") {
+        if (!module.enabled) module.runtime = { process: "stopped", pid: null, startedAt: null };
+        module.status = module.enabled ? "installed" : "disabled";
+        refresh();
+        return ok(module.enabled ? "Модуль «Часы и аптайм» включён" : "Модуль «Часы и аптайм» отключён");
+      }
+      module.status = module.enabled ? "applied" : "installed";
       refresh();
-      return ok("Модуль запущен");
+      const message = module.kind === "tweak" ? (module.enabled ? "Твик применён: File name extensions are now shown in Explorer." : "Твик отменён: Explorer file extension setting restored.") : module.enabled ? "Драйвер установлен" : "Драйвер удалён";
+      return ok(message);
     }
     case "saveConfig": {
       Object.assign(state.config, args.patch || {});
@@ -257,9 +158,7 @@ async function handleCommand(request) {
       return ok("Репозиторий каталога не указан — используется встроенный каталог.");
     case "checkUpdates":
       refresh();
-      return ok("GitHub-репозитории не настроены — проверять нечего.");
-    case "openGuide":
-      return ok("guide");
+      return ok("Проверка завершена. Доступно обновлений: 0.");
     case "installModule":
       return fail("В демо-режиме установка отключена");
     default:
@@ -276,13 +175,12 @@ w.ipc = {
       return;
     }
     Promise.resolve(handleCommand(request))
-      .then((result) => {
-        emit({ type: "response", id: request.id, payload: result });
-      })
+      .then((result) => emit({ type: "response", id: request.id, payload: result }))
       .catch((error) => emit({ type: "response", id: request.id, payload: { ok: false, data: null, error: String(error) } }));
   },
 };
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function waitFor(fn, label, timeout = 6000) {
   const end = Date.now() + timeout;
   let lastError;
@@ -293,12 +191,10 @@ async function waitFor(fn, label, timeout = 6000) {
     } catch (error) {
       lastError = error;
     }
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await sleep(25);
   }
   throw new Error(`Timeout waiting for ${label}${lastError ? `: ${lastError.message}` : ""}`);
 }
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const bodyText = () => w.document.body.textContent.replace(/\s+/g, " ").trim();
 const buttonByText = (text, scope = w.document) =>
   [...scope.querySelectorAll("button")].find((button) => (button.textContent || "").replace(/\s+/g, " ").trim() === text) ||
@@ -308,146 +204,104 @@ function click(button, label) {
   button.click();
 }
 function setValue(element, value) {
-  const proto = element.tagName === "TEXTAREA" ? w.HTMLTextAreaElement.prototype : w.HTMLInputElement.prototype;
-  Object.getOwnPropertyDescriptor(proto, "value").set.call(element, value);
+  Object.getOwnPropertyDescriptor(w.HTMLInputElement.prototype, "value").set.call(element, value);
   element.dispatchEvent(new w.Event("input", { bubbles: true }));
 }
 function sectionSnapshot(name) {
   const text = w.document.querySelector("main")?.textContent.replace(/\s+/g, " ").trim() || "";
   fs.writeFileSync(path.join(outputDir, `${name}.txt`), text, "utf8");
-  return text;
 }
 const results = [];
 const check = (label, condition) => {
   results.push({ label, ok: Boolean(condition) });
   if (!condition) console.error(`FAIL: ${label}`);
 };
+const nav = (label) => click([...w.document.querySelectorAll(".nav-item")].find((button) => button.textContent.includes(label)), `nav ${label}`);
+const sidebarModule = (name) => click([...w.document.querySelectorAll(".sidebar-module")].find((button) => button.textContent.includes(name)), `sidebar ${name}`);
 
 (async () => {
   w.eval(appScript);
   await waitFor(() => w.document.querySelector(".sidebar"), "app render");
   await sleep(150);
   let text = bodyText();
-  check("overview shows greeting and hero", /Один хаб/.test(text) && /Все ваши проекты/.test(text));
-  check("overview lists both demo modules", /Быстрые заметки/.test(text) && /Пульс системы/.test(text));
-  check("overview flags unconfigured GitHub", /Подключите GitHub/.test(text));
+  check("overview shows external-module hero", /Один хаб/.test(text) && /Все ваши инструменты/.test(text));
+  check("overview lists both demo modules", /Часы и аптайм/.test(text) && /Расширения файлов/.test(text));
+  check("overview shows kind chips", /Программа/.test(text) && /Твик Windows/.test(text));
+  check("overview no longer prompts to configure GitHub", !/Подключите GitHub/.test(text));
   check("overview metrics rendered", /Установлено модулей/.test(text) && /Автообновления/.test(text));
   sectionSnapshot("01-overview");
 
-  click([...w.document.querySelectorAll(".nav-item")].find((b) => b.textContent.includes("Модули")), "nav modules");
+  nav("Модули");
   await waitFor(() => w.document.querySelector(".modules-page"), "modules page");
   text = bodyText();
-  check("modules page shows cards", w.document.querySelectorAll(".module-card").length === 2);
-  check("catalog bar present", /Встроенный каталог/.test(text));
+  check("modules page shows two cards", w.document.querySelectorAll(".module-card").length === 2);
+  check("modules catalog uses external module wording", /программы, драйверы устройств и твики Windows/i.test(text));
   sectionSnapshot("02-modules");
-
   const search = w.document.querySelector(".search-field input");
-  setValue(search, "пульс");
+  setValue(search, "часы");
   await sleep(120);
-  check("search filters module cards", w.document.querySelectorAll(".module-card").length === 1 && /Пульс системы/.test(w.document.querySelector(".module-card").textContent));
+  check("search filters module cards", w.document.querySelectorAll(".module-card").length === 1 && /Часы и аптайм/.test(w.document.querySelector(".module-card").textContent));
   setValue(search, "");
   await sleep(100);
-
   click(buttonByText("Установить из GitHub"), "open install dialog");
   await waitFor(() => w.document.querySelector(".modal"), "install modal");
-  check("install dialog explains trust model", /правами вашего пользователя/.test(w.document.querySelector(".modal").textContent));
+  check("install dialog explains external modules", /внешние программы, драйверы и твики Windows/.test(w.document.querySelector(".modal").textContent));
   click(w.document.querySelector(".modal-close"), "close modal");
   await sleep(80);
 
-  click([...w.document.querySelectorAll(".sidebar-module")].find((b) => b.textContent.includes("Быстрые заметки")), "open notes");
-  await waitFor(() => w.document.querySelector(".module-detail-page"), "module detail");
-  await waitFor(() => w.document.querySelector(".panel-blocks"), "notes panel loaded");
-  await waitFor(() => /Процесс запущен/.test(w.document.querySelector(".runtime-strip")?.textContent || ""), "runtime status refresh");
+  sidebarModule("Часы и аптайм");
+  await waitFor(() => w.document.querySelector(".module-detail-page"), "clock detail");
   text = w.document.querySelector(".module-detail-page").textContent.replace(/\s+/g, " ").trim();
-  check("module detail shows hero and stats", /Быстрые заметки/.test(text) && /Всего заметок/.test(text) && /Процесс запущен/.test(text));
-  check("module detail shows quick actions", Boolean(buttonByText("Добавить заметку")) && Boolean(buttonByText("Очистить всё")));
-  sectionSnapshot("03-module-notes");
+  check("program detail shows separate-window facts", /Программа/.test(text) && /собственное окно/.test(text) && /Программа готова к запуску/.test(text));
+  sectionSnapshot("03-module-clock");
+  click(buttonByText("Запустить"), "launch clock");
+  await waitFor(() => moduleById("com.dopehub.clock").status === "running" && /Программа запущена/.test(w.document.querySelector(".module-detail-page").textContent), "clock running state");
+  check("launching program shows running state and PID", /PID 4242/.test(w.document.querySelector(".runtime-strip").textContent));
+  click(buttonByText("Остановить"), "stop clock");
+  await waitFor(() => /Программа готова к запуску/.test(w.document.querySelector(".module-detail-page").textContent), "clock stopped state");
+  check("stopping program returns to ready state", moduleById("com.dopehub.clock").status === "installed");
+  check("program enabled switch exists", Boolean(w.document.querySelector(".hero-switch-box .switch")));
+  click(w.document.querySelector(".hero-switch-box .switch"), "disable clock");
+  await waitFor(() => moduleById("com.dopehub.clock").enabled === false && /Программа отключена/.test(w.document.querySelector(".module-detail-page").textContent), "clock disabled state");
+  check("disabled program blocks launch", buttonByText("Запустить")?.disabled === true);
+  click(w.document.querySelector(".hero-switch-box .switch"), "enable clock");
+  await waitFor(() => moduleById("com.dopehub.clock").enabled === true && /Программа включена/.test(w.document.querySelector(".module-detail-page").textContent), "clock enabled state");
+  check("enabled program can launch again", buttonByText("Запустить")?.disabled === false);
 
-  click(buttonByText("Добавить заметку"), "add note action");
-  await waitFor(() => w.document.querySelector(".modal"), "action modal");
-  check("action form modal opened with fields", /Текст заметки/.test(w.document.querySelector(".modal").textContent));
-  const textarea = w.document.querySelector(".modal textarea");
-  setValue(textarea, "Проверить обновление модулей");
-  await sleep(50);
-  click(w.document.querySelector(".modal-footer .btn-primary"), "submit action");
-  await waitFor(() => !w.document.querySelector(".modal"), "action modal closes");
-  await waitFor(() => /Проверить обновление модулей/.test(w.document.querySelector(".panel-blocks")?.textContent || ""), "new note in panel");
-  check("new note appears in panel", /Всего заметок\s*1/.test(w.document.querySelector(".panel-blocks").textContent.replace(/\s+/g, " ")));
+  sidebarModule("Расширения файлов");
+  await waitFor(() => /Твик не применён/.test(w.document.querySelector(".module-detail-page")?.textContent || ""), "tweak detail");
+  text = w.document.querySelector(".module-detail-page").textContent.replace(/\s+/g, " ").trim();
+  check("tweak detail explains apply/revert hooks", /Твик/.test(text) && /apply/.test(text) && /revert/.test(text) && Boolean(buttonByText("Применить твик")));
+  sectionSnapshot("04-module-tweak");
+  click(buttonByText("Применить твик"), "apply tweak");
+  await waitFor(() => moduleById("com.dopehub.file-extensions").status === "applied" && /Твик применён/.test(w.document.querySelector(".module-detail-page").textContent), "tweak applied state");
+  check("applying tweak updates state and shows revert button", Boolean(buttonByText("Отменить изменения")));
+  click(buttonByText("Отменить изменения"), "revert tweak");
+  await waitFor(() => moduleById("com.dopehub.file-extensions").status === "installed" && /Твик не применён/.test(w.document.querySelector(".module-detail-page").textContent), "tweak not applied state");
+  check("reverting tweak restores not-applied state", Boolean(buttonByText("Применить твик")));
 
-  click(buttonByText("Очистить всё"), "clear notes action");
-  await waitFor(() => w.document.querySelector(".modal"), "confirm modal");
-  check("danger action asks for confirmation", /Удалить все заметки/.test(w.document.querySelector(".modal").textContent));
-  click(w.document.querySelector(".modal-footer .btn-danger"), "confirm clear");
-  await waitFor(() => !w.document.querySelector(".modal"), "confirm modal closes");
-  await waitFor(() => /Пока нет ни одной заметки/.test(w.document.querySelector(".panel-blocks")?.textContent || ""), "empty notes state");
-  check("cleared panel shows empty state", /Пока нет ни одной заметки/.test(w.document.querySelector(".panel-blocks").textContent));
-
-  click([...w.document.querySelectorAll(".tab-button")].find((b) => b.textContent.includes("Настройки")), "settings tab");
-  await waitFor(() => w.document.querySelector(".settings-fields"), "settings form");
-  check("settings tab renders all five fields", w.document.querySelectorAll(".settings-fields .field-row").length === 5);
-  const range = w.document.querySelector(".settings-fields input[type=range]");
-  check("range field rendered with value", Boolean(range) && range.value === "4");
-  sectionSnapshot("04-module-settings");
-  // Toggle "Закреплённые сверху" (second field row).
-  const toggleRows = w.document.querySelectorAll(".settings-fields .field-row");
-  click(toggleRows[1].querySelector(".switch"), "toggle pinned_first");
-  await waitFor(() => w.document.querySelector(".save-indicator")?.textContent.includes("Сохранено"), "saved indicator");
-  check("toggle setting saved", state.modules[0].settings.pinned_first === false);
-  // Change the select setting.
-  const sortSelect = w.document.querySelector(".settings-fields select");
-  sortSelect.value = "oldest";
-  sortSelect.dispatchEvent(new w.Event("change", { bubbles: true }));
-  await waitFor(() => state.modules[0].settings.sort_order === "oldest", "select setting saved");
-  check("select setting saved", state.modules[0].settings.sort_order === "oldest");
-  // Change the range setting.
-  const rangeInput = w.document.querySelector(".settings-fields input[type=range]");
-  setValue(rangeInput, "6");
-  await waitFor(() => state.modules[0].settings.max_preview === 6, "range setting saved");
-  check("range setting saved", state.modules[0].settings.max_preview === 6);
-
-  click([...w.document.querySelectorAll(".tab-button")].find((b) => b.textContent.includes("Панель")), "panel tab");
-  await waitFor(() => w.document.querySelector(".panel-blocks"), "panel tab restored");
-  check("panel still rendered after settings changes", /Всего заметок/.test(w.document.querySelector(".panel-blocks").textContent));
-
-  click([...w.document.querySelectorAll(".nav-item")].find((b) => b.textContent.includes("Обновления")), "nav updates");
+  nav("Обновления");
   await waitFor(() => w.document.querySelector(".updates-page"), "updates page");
   text = bodyText();
-  check("updates page shows hub and modules sections", /DopeHub/.test(text) && /Обновления модулей/.test(text));
-  check("updates page shows GitHub setup hint", /Репозиторий хаба не подключён/.test(text));
+  check("updates page mentions external modules", /Хаб и внешние модули/.test(text) && /Обновления модулей/.test(text));
+  check("updates page explains manual updates for active tweaks", /Активные твики и драйверы/.test(text));
   sectionSnapshot("05-updates");
 
-  click([...w.document.querySelectorAll(".nav-item")].find((b) => b.textContent.includes("Настройки")), "nav settings");
+  nav("Настройки");
   await waitFor(() => w.document.querySelector(".settings-page"), "settings page");
   text = bodyText();
-  check("settings page has GitHub fields", Boolean(w.document.querySelector("input[placeholder*='your-name/dopehub']")) && /Репозиторий каталога/.test(text));
-  check("settings page explains token storage", /в открытом виде/.test(text));
-  const hubInput = w.document.querySelector("input[placeholder*='your-name/dopehub']");
-  const catalogInput = w.document.querySelector("input[placeholder*='dopehub-catalog']");
+  check("settings page prefilled with production repos", w.document.querySelector("input[value='zomb1ch/dopehub']") !== null && w.document.querySelector("input[value='zomb1ch/dopehub-catalog']") !== null);
+  check("settings page describes external module model", /Как работают модули/.test(text) && !/Останавливать модули после простоя/.test(text));
+  sectionSnapshot("06-settings");
+  const hubInput = w.document.querySelector("input[value='zomb1ch/dopehub']");
   setValue(hubInput, "demo/dopehub");
-  setValue(catalogInput, "demo/dopehub-catalog");
   await sleep(80);
   check("unsaved changes indicator appears", /Есть несохранённые изменения/.test(w.document.querySelector(".settings-page").textContent));
   click(buttonByText("Сохранить", w.document.querySelector(".settings-section-foot")), "save settings");
   await waitFor(() => state.config.hubRepo === "demo/dopehub", "config saved");
   await sleep(150);
-  check("saved config clears dirty indicator", !/Есть несохранённые изменения/.test(w.document.querySelector(".settings-page").textContent));
-  sectionSnapshot("06-settings");
+  check("saved config clears dirty indicator", !/Есть несозданные изменения/.test(w.document.querySelector(".settings-page").textContent) && !/Есть несохранённые изменения/.test(w.document.querySelector(".settings-page").textContent));
 
-  // Back to module: disable and verify locked panel.
-  click([...w.document.querySelectorAll(".sidebar-module")].find((b) => b.textContent.includes("Пульс системы")), "open pulse");
-  await waitFor(() => w.document.querySelector(".module-detail-page"), "pulse detail");
-  await waitFor(() => w.document.querySelector(".panel-blocks"), "pulse panel");
-  check("pulse panel shows CPU/RAM/uptime", /Загрузка CPU/.test(w.document.querySelector(".panel-blocks").textContent) && /17%/.test(w.document.querySelector(".panel-blocks").textContent));
-  const heroSwitch = w.document.querySelector(".hero-switch-box .switch");
-  click(heroSwitch, "disable pulse");
-  await waitFor(() => /Модуль отключён/.test(w.document.querySelector(".disabled-module-card")?.textContent || ""), "pulse disabled panel");
-  check("disabled module shows locked panel", Boolean(w.document.querySelector(".disabled-module-card")) && Boolean(buttonByText("Включить модуль")));
-  click(buttonByText("Включить модуль"), "enable pulse again");
-  await waitFor(() => w.document.querySelector(".runtime-strip"), "pulse re-enabled");
-  await waitFor(() => w.document.querySelector(".panel-blocks"), "pulse panel reloaded");
-  check("enabled module reloads panel", /Загрузка CPU/.test(w.document.querySelector(".panel-blocks").textContent));
-
-  await sleep(150);
   const failed = results.filter((result) => !result.ok);
   const report = { checks: results.length, failed: failed.map((item) => item.label), jsErrors };
   fs.writeFileSync(path.join(outputDir, "report.json"), JSON.stringify(report, null, 2), "utf8");

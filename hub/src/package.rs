@@ -278,11 +278,12 @@ mod tests {
     }
 
     const MANIFEST: &str = r#"{
-      "schemaVersion": 1,
+      "schemaVersion": 2,
       "id": "com.example.demo",
       "name": "Demo",
       "version": "1.2.3",
-      "runtime": { "command": "node", "args": ["index.mjs"] }
+      "kind": "program",
+      "run": { "command": "node", "args": ["index.mjs"] }
     }"#;
 
     #[test]

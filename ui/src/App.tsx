@@ -24,13 +24,23 @@ interface ConfirmState {
   module: ModuleView;
 }
 
+function uninstallMessage(module: ModuleView): string {
+  const tail = `${module.elevated ? " Windows может запросить права администратора (UAC)." : ""} Это действие нельзя отменить.`;
+  if (module.kind === "program") {
+    return `Программа «${module.name}» будет остановлена, если запущена. Файлы модуля, журнал и папка данных будут удалены.${tail}`;
+  }
+  if (module.kind === "tweak") {
+    return `Твик «${module.name}» будет отменён, если применён, затем файлы модуля, журнал и папка данных будут удалены.${tail}`;
+  }
+  return `Драйвер «${module.name}» будет удалён из системы, если установлен, затем файлы модуля, журнал и папка данных будут удалены.${tail}`;
+}
+
 export default function App() {
   const [state, setState] = useState<BootstrapState | null>(null);
   const [loading, setLoading] = useState(true);
   const [bootError, setBootError] = useState<string | null>(null);
   const [page, setPage] = useState<Page>({ name: "overview" });
   const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const [panelNonce, setPanelNonce] = useState(0);
   const [busyModuleId, setBusyModuleId] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
@@ -111,9 +121,6 @@ export default function App() {
         case "toast":
           pushToast(event.level, event.title, event.body);
           break;
-        case "panelInvalidate":
-          setPanelNonce((value) => value + 1);
-          break;
         default:
           break;
       }
@@ -148,13 +155,9 @@ export default function App() {
       setBusyModuleId(module.id);
       try {
         const message = await invoke<string>("setModuleEnabled", { id: module.id, enabled });
-        pushToast("success", enabled ? "Модуль включён" : "Модуль отключён", message);
+        pushToast("success", "Готово", message);
       } catch (error) {
-        pushToast(
-          "error",
-          enabled ? "Не удалось включить модуль" : "Не удалось отключить модуль",
-          normalizeError(errorMessage(error)),
-        );
+        pushToast("error", "Не удалось выполнить действие", normalizeError(errorMessage(error)));
       } finally {
         setBusyModuleId(null);
       }
@@ -436,7 +439,6 @@ export default function App() {
                 module={selectedModule}
                 state={state}
                 busy={busyModuleId === selectedModule.id}
-                panelNonce={panelNonce}
                 onBack={() => navigate({ name: "modules" })}
                 onToggle={(module, enabled) => void toggleModule(module, enabled)}
                 onUpdate={(module) => void updateModule(module)}
@@ -481,8 +483,8 @@ export default function App() {
           title={confirm.type === "uninstall" ? "Удалить модуль?" : `Установить «${confirm.module.name}»?`}
           message={
             confirm.type === "uninstall"
-              ? `Пакет модуля «${confirm.module.name}», его настройки и данные будут удалены. Это действие нельзя отменить.`
-              : `Хаб скачает последний релиз из GitHub-репозитория ${confirm.module.repo || "модуля"} и проверит контрольную сумму SHA-256. Модуль выполняется как отдельный процесс с правами вашего пользователя — устанавливайте только проекты, которым доверяете.`
+              ? uninstallMessage(confirm.module)
+              : `Хаб скачает последний релиз из GitHub-репозитория ${confirm.module.repo || "модуля"} и проверит контрольную сумму SHA-256. Модули — это отдельные программы, драйверы и твики Windows: они работают на вашем компьютере, а драйверы и некоторые действия могут запросить права администратора (UAC). Устанавливайте только проекты, которым доверяете.`
           }
           confirmLabel={
             confirmBusy

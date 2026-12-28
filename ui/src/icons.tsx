@@ -2,6 +2,7 @@ import type { SVGProps } from "react";
 import {
   Activity,
   AlertTriangle,
+  AppWindow,
   ArrowLeft,
   ArrowUpRight,
   BarChart3,
@@ -27,6 +28,7 @@ import {
   Code2,
   Coffee,
   Compass,
+  Cpu,
   Database,
   LayoutDashboard,
   Download,
@@ -93,6 +95,7 @@ import {
 export const ICONS: Record<string, LucideIcon> = {
   activity: Activity,
   alert: AlertTriangle,
+  "app-window": AppWindow,
   "arrow-left": ArrowLeft,
   "arrow-up-right": ArrowUpRight,
   bell: Bell,
@@ -113,6 +116,7 @@ export const ICONS: Record<string, LucideIcon> = {
   code: Code2,
   coffee: Coffee,
   compass: Compass,
+  cpu: Cpu,
   database: Database,
   dashboard: LayoutDashboard,
   download: Download,

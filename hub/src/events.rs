@@ -37,8 +37,6 @@ pub enum UiEvent {
         level: String,
     },
     #[serde(rename_all = "camelCase")]
-    PanelInvalidate { module_id: String },
-    #[serde(rename_all = "camelCase")]
     Window { action: String },
     Exit,
 }
@@ -74,10 +72,6 @@ impl EventSink {
             body: body.into(),
             level: level.to_string(),
         });
-    }
-
-    pub fn invalidate_panel(&self, module_id: &str) {
-        self.send(UiEvent::PanelInvalidate { module_id: module_id.to_string() });
     }
 
     pub fn window(&self, action: &str) {

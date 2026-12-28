@@ -1,53 +1,18 @@
 export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 
-export type FieldType = "toggle" | "text" | "textarea" | "password" | "number" | "range" | "select" | "color";
-
-export interface SelectOption {
-  value: string;
-  label: string;
-}
-
-export interface FieldDef {
-  key: string;
-  label: string;
-  description?: string | null;
-  type: FieldType;
-  default?: JsonValue | null;
-  options?: SelectOption[];
-  min?: number | null;
-  max?: number | null;
-  step?: number | null;
-  placeholder?: string | null;
-  unit?: string | null;
-  required?: boolean;
-  rows?: number | null;
-  maxLength?: number | null;
-}
-
-export type ActionStyle = "primary" | "secondary" | "danger";
-
-export interface ActionDef {
-  id: string;
-  label: string;
-  description?: string | null;
-  icon?: string | null;
-  style?: ActionStyle | null;
-  confirm?: string | null;
-  inputs?: FieldDef[];
-}
-
-export type ModuleStatus = "notInstalled" | "disabled" | "idle" | "running" | "error" | "incompatible";
+export type ModuleKind = "program" | "tweak" | "driver";
+export type ModuleStatus = "notInstalled" | "disabled" | "installed" | "running" | "applied" | "error";
 
 export interface RuntimeView {
-  process: "running" | "stopped" | "error";
+  process: "running" | "stopped";
   pid: number | null;
   startedAt: string | null;
-  lastError: string | null;
 }
 
 export interface ModuleView {
   id: string;
   name: string;
+  kind: ModuleKind;
   installedVersion: string | null;
   latestVersion: string | null;
   summary: string;
@@ -63,11 +28,10 @@ export interface ModuleView {
   enabled: boolean;
   compatible: boolean;
   updateAvailable: boolean;
+  elevated: boolean;
   status: ModuleStatus;
   runtime: RuntimeView;
-  settingsSchema: FieldDef[];
-  actions: ActionDef[];
-  settings: Record<string, JsonValue>;
+  lastError: string | null;
   permissions: string[];
   timeoutMs: number;
   installedAt: string | null;
@@ -82,11 +46,9 @@ export interface ConfigView {
   checkIntervalHours: number;
   autoUpdateHub: boolean;
   autoUpdateModules: boolean;
-  runtimeIdleMinutes: number;
   githubToken: string;
   seededDemos: boolean;
   enabled: Record<string, boolean>;
-  moduleSettings: Record<string, Record<string, JsonValue>>;
   repoOverrides: Record<string, string>;
   lastUpdateCheck: string | null;
 }
@@ -99,7 +61,6 @@ export interface ConfigPatch {
   checkIntervalHours?: number;
   autoUpdateHub?: boolean;
   autoUpdateModules?: boolean;
-  runtimeIdleMinutes?: number;
   githubToken?: string;
 }
 
@@ -146,43 +107,6 @@ export interface BootstrapState {
   lastUpdateCheck: string | null;
 }
 
-export interface StatsBlock {
-  type: "stats";
-  items: Array<{ label: string; value: string; hint?: string | null }>;
-}
-
-export interface ListBlock {
-  type: "list";
-  title?: string | null;
-  empty?: string | null;
-  items: Array<{ title: string; subtitle?: string | null; badge?: string | null }>;
-}
-
-export interface TextBlock {
-  type: "text";
-  title?: string | null;
-  text: string;
-}
-
-export interface CalloutBlock {
-  type: "callout";
-  tone?: "info" | "success" | "warning" | "danger" | string;
-  title?: string | null;
-  text: string;
-}
-
-export type PanelBlock = StatsBlock | ListBlock | TextBlock | CalloutBlock | { type: string; [key: string]: unknown };
-
-export interface PanelData {
-  blocks: PanelBlock[];
-}
-
-export interface ActionResponse {
-  message: string | null;
-  panel: PanelData | null;
-  panelError: string | null;
-}
-
 export type Page = { name: "overview" } | { name: "modules" } | { name: "updates" } | { name: "settings" } | { name: "module"; id: string };
 
 export type ToastLevel = "info" | "success" | "warning" | "error";
@@ -204,5 +128,4 @@ export type HubEvent =
   | { type: "response"; id: number; payload: RpcOutcome }
   | { type: "refresh" }
   | { type: "toast"; title: string; body: string; level: ToastLevel }
-  | { type: "panelInvalidate"; moduleId: string }
   | { type: "exit" };

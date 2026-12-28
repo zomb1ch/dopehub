@@ -8,7 +8,7 @@ use semver::Version;
 use sha2::{Digest, Sha256};
 
 use crate::models::{
-    is_hex_color, normalize_repo, tag_version, validate_branch, validate_module_id, CatalogFile, ReleaseAsset,
+    is_hex_color, is_valid_kind, normalize_repo, tag_version, validate_branch, validate_module_id, CatalogFile, ReleaseAsset,
     ReleaseInfo, HUB_SCHEMA_VERSION,
 };
 
@@ -180,6 +180,11 @@ pub fn validate_catalog_file(mut file: CatalogFile) -> Result<CatalogFile> {
         }
         if entry.name.trim().is_empty() || entry.name.chars().count() > 64 {
             bail!("Каталог: у модуля «{}» некорректное имя", entry.id);
+        }
+        if let Some(kind) = &entry.kind {
+            if !is_valid_kind(kind) {
+                bail!("Каталог: у модуля «{}» некорректный kind «{kind}» (ожидается program, tweak или driver)", entry.id);
+            }
         }
         if entry.summary.chars().count() > 400 || entry.description.chars().count() > 6_000 {
             bail!("Каталог: у модуля «{}» слишком длинное описание", entry.id);

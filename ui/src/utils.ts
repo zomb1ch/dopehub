@@ -1,4 +1,5 @@
-import type { FieldDef, JsonValue, ModuleStatus, ModuleView, ToastLevel } from "./types";
+import type { CSSProperties } from "react";
+import type { ModuleKind, ModuleStatus, ModuleView } from "./types";
 
 export function hexToRgba(hex: string | null | undefined, alpha: number): string {
   const value = /^#[0-9a-fA-F]{6}$/.test(hex ?? "") ? (hex as string) : "#C8F560";
@@ -44,17 +45,39 @@ export function formatBytes(bytes: number | null | undefined): string {
   return `${Math.ceil(bytes / 1024)} КБ`;
 }
 
-export const STATUS_LABEL: Record<ModuleStatus, string> = {
-  notInstalled: "Не установлен",
-  disabled: "Отключён",
-  idle: "Готов к запуску",
-  running: "Работает",
-  error: "Ошибка запуска",
-  incompatible: "Нужно обновить хаб",
+export const KIND_LABEL: Record<ModuleKind, string> = {
+  program: "Программа",
+  tweak: "Твик Windows",
+  driver: "Драйвер",
 };
 
+export const KIND_ICON: Record<ModuleKind, string> = {
+  program: "app-window",
+  tweak: "sliders",
+  driver: "cpu",
+};
+
+export const KIND_DESCRIPTION: Record<ModuleKind, string> = {
+  program: "Отдельная программа со своим окном и настройками",
+  tweak: "Кастомизация Windows с возможностью отмены",
+  driver: "Драйвер устройства или компонента Windows",
+};
+
+export const STATUS_LABEL: Record<ModuleStatus, Record<ModuleKind, string>> = {
+  notInstalled: { program: "Не установлена", tweak: "Не установлен", driver: "Не установлен" },
+  disabled: { program: "Отключена", tweak: "Отключён", driver: "Отключён" },
+  installed: { program: "Готова к запуску", tweak: "Не применён", driver: "Драйвер не установлен" },
+  running: { program: "Запущена", tweak: "Применён", driver: "Драйвер установлен" },
+  applied: { program: "Готова к запуску", tweak: "Применён", driver: "Драйвер установлен" },
+  error: { program: "Ошибка выполнения", tweak: "Ошибка выполнения", driver: "Ошибка выполнения" },
+};
+
+export function statusLabel(module: Pick<ModuleView, "kind" | "status">): string {
+  return STATUS_LABEL[module.status]?.[module.kind] ?? module.status;
+}
+
 export function isRunning(module: ModuleView): boolean {
-  return module.status === "running";
+  return module.kind === "program" && module.status === "running";
 }
 
 export function sortModules(modules: ModuleView[]): ModuleView[] {
@@ -66,71 +89,11 @@ export function sortModules(modules: ModuleView[]): ModuleView[] {
   });
 }
 
-export function fieldDefault(field: FieldDef): JsonValue {
-  if (field.default !== undefined && field.default !== null) return field.default;
-  switch (field.type) {
-    case "toggle":
-      return false;
-    case "number":
-    case "range":
-      return field.min ?? 0;
-    case "select":
-      return field.options?.[0]?.value ?? "";
-    case "color":
-      return "#C8F560";
-    default:
-      return "";
-  }
-}
-
-export function valuesForFields(fields: FieldDef[] | undefined, current?: Record<string, JsonValue>): Record<string, JsonValue> {
-  const values: Record<string, JsonValue> = {};
-  for (const field of fields ?? []) {
-    values[field.key] = current && current[field.key] !== undefined ? current[field.key] : fieldDefault(field);
-  }
-  return values;
-}
-
-export function validateFieldValue(field: FieldDef, value: JsonValue | undefined): string | null {
-  const label = field.label || field.key;
-  if (field.type === "toggle") {
-    return typeof value === "boolean" ? null : `Поле «${label}» должно быть переключателем`;
-  }
-  if (field.type === "text" || field.type === "textarea" || field.type === "password") {
-    if (typeof value !== "string") return `Заполните поле «${label}»`;
-    if (field.required && value.trim() === "") return `Заполните поле «${label}»`;
-    if (field.maxLength && value.length > field.maxLength) return `Поле «${label}» длиннее ${field.maxLength} символов`;
-    return null;
-  }
-  if (field.type === "number" || field.type === "range") {
-    if (typeof value !== "number" || !Number.isFinite(value)) return `Поле «${label}» должно быть числом`;
-    if (field.min !== null && field.min !== undefined && value < field.min) return `Минимум для «${label}» — ${field.min}`;
-    if (field.max !== null && field.max !== undefined && value > field.max) return `Максимум для «${label}» — ${field.max}`;
-    if (field.step && field.step > 0) {
-      const steps = (value - (field.min ?? 0)) / field.step;
-      if (Math.abs(steps - Math.round(steps)) > 1e-6) return `Значение «${label}» должно быть кратно шагу ${field.step}`;
-    }
-    return null;
-  }
-  if (field.type === "select") {
-    if (typeof value !== "string" || !(field.options ?? []).some((option) => option.value === value)) return `Выберите значение для «${label}»`;
-    return null;
-  }
-  if (field.type === "color") {
-    return typeof value === "string" && /^#[0-9a-fA-F]{6}$/.test(value) ? null : `Укажите цвет «${label}» в формате #RRGGBB`;
-  }
-  return null;
-}
-
-export function accentStyle(accent: string | null | undefined): React.CSSProperties {
+export function accentStyle(accent: string | null | undefined): CSSProperties {
   const safe = safeAccent(accent);
   return {
     ["--accent" as string]: safe,
     ["--accent-soft" as string]: hexToRgba(safe, 0.14),
     ["--accent-border" as string]: hexToRgba(safe, 0.28),
   };
-}
-
-export function toastIconLevel(level: ToastLevel): ToastLevel {
-  return level;
 }

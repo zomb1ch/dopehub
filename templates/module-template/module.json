@@ -1,91 +1,24 @@
 {
-  "schemaVersion": 1,
-  "id": "com.example.myproject",
-  "name": "Мой проект",
+  "schemaVersion": 2,
+  "id": "com.example.myprogram",
+  "name": "Моё приложение",
   "version": "1.0.0",
-  "summary": "Шаблон модуля DopeHub: настройки, действия, панель и локальное хранение.",
-  "description": "Замените этот текст описанием вашего проекта. Шаблон уже умеет читать настройки, сохранять данные в папке модуля, отдавать панель из стандартных блоков и выполнять быстрые действия.",
+  "kind": "program",
+  "summary": "Шаблон внешнего модуля DopeHub: отдельная программа или скрипт со своим окном.",
+  "description": "Замените этот текст описанием проекта. Модуль вида program — это самостоятельная программа: DopeHub скачивает и обновляет файлы, запускает процесс по кнопке и может остановить его. Для твика Windows используйте kind=tweak с командами apply/revert, для драйвера — kind=driver с командами install/uninstall (примеры в README и руководстве).",
   "author": "Ваше имя",
-  "category": "Утилиты",
-  "icon": "sparkles",
-  "accent": "#A78BFA",
+  "category": "Программы",
+  "icon": "app-window",
+  "accent": "#7DD3FC",
   "repo": "",
   "homepage": "",
   "license": "MIT",
-  "minHubVersion": "0.1.0",
-  "timeoutMs": 8000,
-  "runtime": {
-    "command": "node",
-    "args": ["backend/index.mjs"]
-  },
-  "permissions": ["storage"],
-  "settings": [
-    {
-      "key": "title",
-      "type": "text",
-      "label": "Заголовок панели",
-      "description": "Показывается в приветственном блоке модуля.",
-      "default": "Мой проект",
-      "placeholder": "Название раздела",
-      "maxLength": 80
-    },
-    {
-      "key": "show_counter",
-      "type": "toggle",
-      "label": "Показывать счётчик записей",
-      "description": "Первый пример переключателя в настройках.",
-      "default": true
-    },
-    {
-      "key": "items_limit",
-      "type": "range",
-      "label": "Записей на панели",
-      "description": "Сколько последних записей показывать в списке.",
-      "default": 5,
-      "min": 2,
-      "max": 10,
-      "step": 1,
-      "unit": "шт."
-    },
-    {
-      "key": "mood",
-      "type": "select",
-      "label": "Настроение",
-      "description": "Пример выпадающего списка. Значение приходит в backend и влияет на подсказку.",
-      "default": "calm",
-      "options": [
-        { "value": "calm", "label": "Спокойное" },
-        { "value": "focus", "label": "Рабочий настрой" },
-        { "value": "creative", "label": "Творческое" }
-      ]
-    }
-  ],
-  "actions": [
-    {
-      "id": "add_item",
-      "label": "Добавить запись",
-      "description": "Пример действия с формой и обязательным полем.",
-      "icon": "plus",
-      "style": "primary",
-      "inputs": [
-        {
-          "key": "text",
-          "type": "textarea",
-          "label": "Текст записи",
-          "placeholder": "Например: идея для следующего модуля…",
-          "required": true,
-          "rows": 3,
-          "maxLength": 500
-        }
-      ]
-    },
-    {
-      "id": "clear_items",
-      "label": "Очистить записи",
-      "description": "Пример опасного действия с подтверждением.",
-      "icon": "trash-2",
-      "style": "danger",
-      "confirm": "Удалить все записи модуля? Это действие нельзя отменить."
-    }
-  ]
+  "minHubVersion": "0.2.0",
+  "timeoutMs": 10000,
+  "permissions": ["launch"],
+  "run": {
+    "command": "powershell.exe",
+    "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-STA", "-File", "scripts/app.ps1"],
+    "elevation": "none"
+  }
 }

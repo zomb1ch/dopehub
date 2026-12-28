@@ -1,8 +1,8 @@
 import type { KeyboardEvent, MouseEvent } from "react";
 import type { ModuleView } from "../types";
-import { Check, ChevronRight, Download, Play } from "../icons";
-import { Spinner, IconTile, StatusPill, Switch } from "./ui";
-import { accentStyle } from "../utils";
+import { Check, ChevronRight, Download } from "../icons";
+import { KindChip, Spinner, IconTile, StatusPill, Switch } from "./ui";
+import { KIND_LABEL, accentStyle, statusLabel } from "../utils";
 
 export function ModuleCard({
   module,
@@ -26,9 +26,10 @@ export function ModuleCard({
     }
   };
   const style = accentStyle(module.accent);
+  const programSwitch = module.kind === "program";
   return (
     <article
-      className={`module-card ${module.installed ? "is-installed" : "is-available"} ${module.installed && !module.enabled ? "is-off" : ""}`}
+      className={`module-card module-kind-${module.kind} ${module.installed ? "is-installed" : "is-available"} ${module.installed && !module.enabled && programSwitch ? "is-off" : ""}`}
       style={style}
       tabIndex={0}
       role="button"
@@ -38,21 +39,14 @@ export function ModuleCard({
     >
       <div className="module-card-glow" aria-hidden="true" />
       <div className="module-card-top">
-        <IconTile icon={module.icon} accent={module.accent} size="md" muted={module.installed && !module.enabled} />
+        <IconTile icon={module.icon} accent={module.accent} size="md" muted={module.installed && !module.enabled && programSwitch} />
         <div className="module-card-title">
           <div className="module-card-name-row">
             <h3>{module.name}</h3>
           </div>
           <div className="module-card-meta">
-            <span className="version-chip">
-              {module.installed
-                ? `v${module.installedVersion ?? "?"}`
-                : module.latestVersion
-                  ? `v${module.latestVersion}`
-                  : "модуль"}
-            </span>
-            {module.category ? <span className="meta-sep">·</span> : null}
-            {module.category ? <span>{module.category}</span> : null}
+            <span className="version-chip">{module.installed ? `v${module.installedVersion ?? "?"}` : module.latestVersion ? `v${module.latestVersion}` : "модуль"}</span>
+            <KindChip kind={module.kind} />
           </div>
         </div>
         <StatusPill module={module} />
@@ -60,22 +54,30 @@ export function ModuleCard({
       <p className="module-card-summary">{module.summary || "Описание модуля пока не заполнено."}</p>
       <div className="module-card-footer">
         {module.installed ? (
-          <div className="module-card-toggle" onClick={stop}>
-            <Switch
-              checked={module.enabled}
-              onChange={(next) => onToggle(module, next)}
-              disabled={busy || !module.compatible}
-              busy={busy}
-              label={module.enabled ? "Отключить модуль" : "Включить модуль"}
-            />
-            <span className="toggle-caption">
-              {module.enabled ? <Check size={13} /> : null}
-              {module.enabled ? "Включён" : "Отключён"}
+          programSwitch ? (
+            <div className="module-card-toggle" onClick={stop}>
+              <Switch
+                checked={module.enabled}
+                onChange={(next) => onToggle(module, next)}
+                disabled={busy || !module.compatible}
+                busy={busy}
+                label={module.enabled ? "Отключить программу" : "Включить программу"}
+              />
+              <span className="toggle-caption">
+                {module.enabled ? <Check size={13} /> : null}
+                {module.enabled ? "Включена" : "Отключена"}
+              </span>
+            </div>
+          ) : (
+            <span className="module-state-caption">
+              {module.kind === "tweak" ? "Твик Windows" : "Драйвер"} · {statusLabel(module)}
+              {module.elevated ? " · UAC" : ""}
             </span>
-          </div>
+          )
         ) : (
           <span className="module-source-caption">
             {module.source === "bundled" ? "Встроенный демо-модуль" : module.source === "github" ? "GitHub Releases" : "Локальный каталог"}
+            {module.elevated ? " · требует администратора" : ""}
           </span>
         )}
         {module.installed ? (
@@ -105,6 +107,7 @@ export function ModuleCard({
           </button>
         )}
       </div>
+      <span className="sr-only">{KIND_LABEL[module.kind]}</span>
     </article>
   );
 }

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -13,27 +13,25 @@ use chrono::{SecondsFormat, Utc};
 use parking_lot::Mutex;
 use semver::Version;
 use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use serde_json::Value;
 
 use crate::catalog::{builtin_catalog, bundled_bytes};
 use crate::events::{EventSink, RpcOutcome};
 use crate::github::{
-    checksum_for, fetch_expected_checksum, find_checksum_asset, pick_hub_asset, pick_module_asset, release_version,
-    validate_catalog_file, verify_checksum, GitHub, MAX_HUB_BYTES, MAX_PACKAGE_BYTES, MAX_TEXT_ASSET_BYTES,
+    find_checksum_asset, pick_hub_asset, pick_module_asset, release_version, validate_catalog_file, verify_checksum, GitHub,
+    MAX_HUB_BYTES, MAX_PACKAGE_BYTES, MAX_TEXT_ASSET_BYTES,
 };
 use crate::models::{
-    build_action_inputs, is_compatible, normalize_repo, normalize_settings, validate_and_normalize_field,
-    validate_branch, validate_module_id, ActionResponse, AppInfo, BootstrapState, CatalogCache, CatalogEntry, CatalogFile,
-    CatalogView, Config, ConfigPatch, FieldDef, HubUpdateView, ModuleView, ReleaseInfo,
-    DEFAULT_TIMEOUT_MS, HUB_SCHEMA_VERSION,
+    is_compatible, normalize_repo, validate_branch, validate_module_id, AppInfo, BootstrapState, CatalogCache,
+    CatalogEntry, CatalogFile, CatalogView, Config, ConfigPatch, HubUpdateView, LifecycleAction, Manifest, ModuleView,
+    ReleaseInfo, HUB_SCHEMA_VERSION, KIND_DRIVER, KIND_PROGRAM, KIND_TWEAK,
 };
 use crate::package::{append_hub_log, prepare_package, recover_stale_installations, scan_installed, write_temp_file};
 use crate::paths::{unix_millis_now, AppPaths};
-use crate::runtime::RuntimeManager;
+use crate::runtime::ModuleRunner;
 
 pub const HUB_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GUIDE_TEXT: &str = include_str!("../../docs/MODULE_GUIDE.md");
-const MAX_PANEL_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Default)]
 struct HubUpdateRuntime {
@@ -78,23 +76,6 @@ struct IpcRequest {
     args: Value,
 }
 
-pub struct HubService {
-    paths: Arc<AppPaths>,
-    events: EventSink,
-    config: Mutex<Config>,
-    catalog_cache: Mutex<Vec<CatalogEntry>>,
-    catalog_status: Mutex<CatalogStatus>,
-    available_updates: Mutex<HashMap<String, String>>,
-    hub_update: Mutex<HubUpdateRuntime>,
-    runtime: RuntimeManager,
-    install_lock: Mutex<()>,
-    check_lock: AtomicBool,
-    exit_requested: AtomicBool,
-    background_started: AtomicBool,
-    started_at: Instant,
-    startup_ms: AtomicU64,
-}
-
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct WindowArgs {
@@ -107,21 +88,39 @@ struct RepoArgs {
     repo: String,
 }
 
+pub struct HubService {
+    paths: Arc<AppPaths>,
+    events: EventSink,
+    config: Mutex<Config>,
+    catalog_cache: Mutex<Vec<CatalogEntry>>,
+    catalog_status: Mutex<CatalogStatus>,
+    available_updates: Mutex<HashMap<String, String>>,
+    hub_update: Mutex<HubUpdateRuntime>,
+    runner: ModuleRunner,
+    install_lock: Mutex<()>,
+    check_lock: AtomicBool,
+    exit_requested: AtomicBool,
+    background_started: AtomicBool,
+    started_at: Instant,
+    startup_ms: AtomicU64,
+}
+
 impl HubService {
     pub fn new(paths: Arc<AppPaths>, events: EventSink, started_at: Instant) -> Result<Arc<Self>> {
         paths.ensure()?;
         let config = load_config(&paths);
         let (catalog_cache, catalog_status) = load_catalog_cache(&paths);
         let hub_update = initial_hub_update(&config);
+        let runner = ModuleRunner::new(events.clone());
         let service = Arc::new(Self {
             paths: paths.clone(),
-            events: events.clone(),
+            events,
             config: Mutex::new(config.clone()),
             catalog_cache: Mutex::new(catalog_cache),
             catalog_status: Mutex::new(catalog_status),
             available_updates: Mutex::new(HashMap::new()),
             hub_update: Mutex::new(hub_update),
-            runtime: RuntimeManager::new(events.clone()),
+            runner,
             install_lock: Mutex::new(()),
             check_lock: AtomicBool::new(false),
             exit_requested: AtomicBool::new(false),
@@ -129,11 +128,9 @@ impl HubService {
             started_at,
             startup_ms: AtomicU64::new(0),
         });
-
         for note in recover_stale_installations(&paths) {
             append_hub_log(&paths, &note);
         }
-        // Keep the persisted config in sync with newly introduced defaults.
         service.persist_config(&config)?;
         service.seed_demos()?;
         Ok(service)
@@ -153,24 +150,21 @@ impl HubService {
     }
 
     fn seed_demos(&self) -> Result<()> {
-        let config = self.config.lock().clone();
-        if config.seeded_demos {
+        if self.config.lock().seeded_demos {
             return Ok(());
         }
         for (entry, bytes) in crate::catalog::bundled_entries() {
             if self.installed(&entry.id)?.is_some() {
                 continue;
             }
-            match self.install_bytes_internal(bytes, Some(&entry.id), None, None, Some(true), true) {
+            match self.install_bytes_internal(bytes, Some(&entry.id), None, None, true) {
                 Ok(_) => {}
                 Err(error) => append_hub_log(&self.paths, &format!("Не удалось установить встроенный модуль {}: {error:#}", entry.id)),
             }
         }
-        {
-            let mut guard = self.config.lock();
-            guard.seeded_demos = true;
-            self.persist_config(&guard)?;
-        }
+        let mut guard = self.config.lock();
+        guard.seeded_demos = true;
+        self.persist_config(&guard)?;
         Ok(())
     }
 
@@ -202,11 +196,7 @@ impl HubService {
                     service.events.request_exit();
                     break;
                 }
-                let idle_minutes = service.config_snapshot().runtime_idle_minutes;
-                let reaped = service.runtime.reap_idle(Duration::from_secs(idle_minutes.saturating_mul(60)));
-                if reaped > 0 {
-                    append_hub_log(&service.paths, &format!("Остановлено по простою модулей: {reaped}"));
-                }
+                service.runner.reap_finished();
                 drop(service);
                 thread::sleep(Duration::from_secs(15));
             }
@@ -269,40 +259,20 @@ impl HubService {
                 Ok(Value::String(self.update_module_command(&id)?))
             }
             "updateAllModules" => Ok(Value::String(self.update_all_modules()?)),
-            "saveModuleSetting" => {
+            "startModule" => {
                 let id = arg_str(args, "id")?;
-                let key = arg_str(args, "key")?;
-                let value = args.get("value").cloned().unwrap_or(Value::Null);
-                Ok(Value::String(self.save_module_setting(&id, &key, value)?))
-            }
-            "resetModuleSettings" => {
-                let id = arg_str(args, "id")?;
-                Ok(Value::String(self.reset_module_settings(&id)?))
-            }
-            "modulePanel" => {
-                let id = arg_str(args, "id")?;
-                self.module_panel(&id)
-            }
-            "runModuleAction" => {
-                let id = arg_str(args, "id")?;
-                let action_id = arg_str(args, "actionId")?;
-                let inputs = args.get("inputs").cloned().unwrap_or(Value::Null);
-                Ok(serde_json::to_value(self.run_module_action(&id, &action_id, inputs)?)?)
+                Ok(Value::String(self.start_module(&id)?))
             }
             "stopModule" => {
                 let id = arg_str(args, "id")?;
                 Ok(Value::String(self.stop_module(&id)?))
-            }
-            "startModule" => {
-                let id = arg_str(args, "id")?;
-                Ok(Value::String(self.start_module(&id)?))
             }
             "checkUpdates" => Ok(Value::String(self.check_updates(false)?)),
             "installHubUpdate" => Ok(Value::String(self.install_hub_update()?)),
             "applyHubUpdate" => Ok(Value::String(self.apply_hub_update()?)),
             "openExternal" => {
                 let url = arg_str(args, "url")?;
-                self.open_external(&url)?;
+                open_external(&url)?;
                 Ok(Value::Null)
             }
             "openGuide" => Ok(Value::String(self.open_guide()?)),
@@ -332,6 +302,13 @@ impl HubService {
                 self.require_installed(&id)?;
                 let dir = self.paths.module_data_dir_for(&id);
                 open_folder(&dir, "данные модуля")?;
+                Ok(Value::Null)
+            }
+            "openModuleFolder" => {
+                let id = arg_str(args, "id")?;
+                self.require_installed(&id)?;
+                let dir = self.paths.module_dir(&id);
+                open_folder(&dir, "папку модуля")?;
                 Ok(Value::Null)
             }
             "window" => {
@@ -368,28 +345,35 @@ impl HubService {
         for entry in catalog_map.values() {
             let installed_module = installed.iter().find(|m| m.manifest.id == entry.id);
             let manifest = installed_module.map(|m| &m.manifest);
-            let name = manifest.map(|m| m.name.clone()).filter(|v| !v.is_empty()).unwrap_or_else(|| entry.name.clone());
-
-            let installed_version = manifest.map(|m| m.version.clone());
-            let repo = resolve_repo(&config, manifest, Some(entry)).unwrap_or_default();
+            let kind = manifest.map(|m| m.kind.clone()).unwrap_or_else(|| entry.kind_or_program().to_string());
             let installed_here = installed_module.is_some();
+            let repo = resolve_repo(&config, manifest, Some(entry)).unwrap_or_default();
             let bundled_available = bundled_bytes(&entry.id).is_some();
-            let enabled = installed_here && *config.enabled.get(&entry.id).unwrap_or(&true);
+            let enabled = installed_here
+                && *config.enabled.get(&entry.id).unwrap_or(&(kind == KIND_PROGRAM));
             let compatible = manifest.map(|m| is_compatible(m, HUB_VERSION)).unwrap_or(true);
-            let runtime_info = self.runtime.info(&entry.id);
+            let runtime_info = self.runner.runtime_info(&entry.id);
+            let last_error = if installed_here { self.runner.last_error(&entry.id) } else { None };
             let status = if !installed_here {
                 "notInstalled"
             } else if !compatible {
-                "incompatible"
-            } else if !enabled {
-                "disabled"
-            } else {
-                match runtime_info.process.as_str() {
-                    "running" => "running",
-                    "error" => "error",
-                    _ => "idle",
+                "error"
+            } else if last_error.is_some() {
+                "error"
+            } else if kind == KIND_PROGRAM {
+                if runtime_info.process == "running" {
+                    "running"
+                } else if enabled {
+                    "installed"
+                } else {
+                    "disabled"
                 }
+            } else if enabled {
+                "applied"
+            } else {
+                "installed"
             };
+            let installed_version = manifest.map(|m| m.version.clone());
             let latest_version = available_updates
                 .get(&entry.id)
                 .cloned()
@@ -415,67 +399,35 @@ impl HubService {
             } else {
                 "local"
             };
-            let settings_schema: Vec<FieldDef> = manifest.map(|m| m.settings.clone()).unwrap_or_default();
-            let actions = manifest.map(|m| m.actions.clone()).unwrap_or_default();
-            let settings = manifest
-                .map(|m| normalize_settings(m, config.module_settings.get(&entry.id)))
-                .unwrap_or_default();
-            let permissions = manifest.map(|m| m.permissions.clone()).unwrap_or_default();
-            let timeout_ms = manifest.map(|m| m.timeout()).unwrap_or(DEFAULT_TIMEOUT_MS);
-            let homepage = manifest
-                .map(|m| m.homepage.clone())
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| entry.homepage.clone());
-            let summary = manifest
-                .map(|m| m.summary.clone())
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| entry.summary.clone());
-            let description = manifest
-                .map(|m| m.description.clone())
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| entry.description.clone());
-            let author = manifest
-                .map(|m| m.author.clone())
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| entry.author.clone());
-            let category = manifest
-                .map(|m| m.category.clone())
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| entry.category.clone());
-            let icon = manifest
-                .map(|m| m.icon.clone())
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| entry.icon.clone());
-            let accent = manifest
-                .map(|m| m.accent.clone())
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| entry.accent.clone());
-
+            let elevated = manifest.map(|m| m.uses_elevation()).unwrap_or_else(|| entry.elevated.unwrap_or(false));
+            let merged_text = |installed_value: Option<&str>, entry_value: &str| -> String {
+                installed_value.filter(|v| !v.trim().is_empty()).unwrap_or(entry_value).to_string()
+            };
             modules.push(ModuleView {
                 id: entry.id.clone(),
-                name,
+                name: merged_text(manifest.map(|m| m.name.as_str()), &entry.name),
+                kind,
                 installed_version,
                 latest_version,
-                summary,
-                description,
-                author,
-                category,
-                icon,
-                accent,
+                summary: merged_text(manifest.map(|m| m.summary.as_str()), &entry.summary),
+                description: merged_text(manifest.map(|m| m.description.as_str()), &entry.description),
+                author: merged_text(manifest.map(|m| m.author.as_str()), &entry.author),
+                category: merged_text(manifest.map(|m| m.category.as_str()), &entry.category),
+                icon: merged_text(manifest.map(|m| m.icon.as_str()), &entry.icon),
+                accent: merged_text(manifest.map(|m| m.accent.as_str()), &entry.accent),
                 repo,
-                homepage,
+                homepage: merged_text(manifest.map(|m| m.homepage.as_str()), &entry.homepage),
                 installed: installed_here,
                 bundled_available,
                 enabled,
                 compatible,
                 update_available,
+                elevated,
                 status: status.to_string(),
                 runtime: runtime_info,
-                settings_schema,
-                actions,
-                settings,
-                permissions,
-                timeout_ms,
+                last_error,
+                permissions: manifest.map(|m| m.permissions.clone()).unwrap_or_default(),
+                timeout_ms: manifest.map(|m| m.timeout()).unwrap_or(120_000),
                 installed_at: installed_module.and_then(|m| m.installed_at.clone()),
                 source: source.to_string(),
             });
@@ -586,12 +538,6 @@ impl HubService {
         if let Some(value) = patch.auto_update_modules {
             next.auto_update_modules = value;
         }
-        if let Some(value) = patch.runtime_idle_minutes {
-            if value > 1_440 {
-                bail!("Тайм-аут простоя должен быть не больше 1440 минут");
-            }
-            next.runtime_idle_minutes = value;
-        }
         if let Some(value) = patch.github_token {
             let trimmed = value.trim();
             if trimmed.len() > 512 || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -648,7 +594,7 @@ impl HubService {
     }
 
     // -----------------------------------------------------------------------
-    // Module installation
+    // Module installation / lifecycle
     // -----------------------------------------------------------------------
 
     fn installed(&self, id: &str) -> Result<Option<crate::package::InstalledModule>> {
@@ -665,52 +611,35 @@ impl HubService {
         let entry = self
             .catalog_entry(id)
             .ok_or_else(|| anyhow!("Модуль не найден в каталоге. Обновите каталог или установите его по ссылке на GitHub."))?;
-        if let Ok(repo) = normalize_repo(&entry.repo) {
-            if !entry.repo.trim().is_empty() {
-                let manifest = self.install_release_internal(&repo, Some(id), None, None)?;
-                return Ok(format!("Модуль «{}» установлен", manifest.name));
-            }
+        if !entry.repo.trim().is_empty() {
+            let repo = normalize_repo(&entry.repo)?;
+            let manifest = self.install_release_internal(&repo, Some(id), None)?;
+            return Ok(install_success_message(&manifest, "установлен"));
         }
         if let Some(bytes) = bundled_bytes(id) {
-            let manifest = self.install_bytes_internal(bytes, Some(id), None, None, None, false)?;
-            return Ok(format!("Модуль «{}» установлен из встроенного пакета", manifest.name));
+            let manifest = self.install_bytes_internal(bytes, Some(id), None, None, false)?;
+            return Ok(install_success_message(&manifest, "установлен из встроенного пакета"));
         }
         bail!("У модуля «{id}» не указан GitHub-репозиторий. Установите его по ссылке owner/repo.")
     }
 
     fn install_from_repo_command(&self, repo_input: &str) -> Result<String> {
         let repo = normalize_repo(repo_input)?;
-        let manifest = self.install_release_internal(&repo, None, None, None)?;
-        let _ = repo;
-        Ok(format!("Модуль «{}» версии {} установлен из GitHub", manifest.name, manifest.version))
+        let manifest = self.install_release_internal(&repo, None, None)?;
+        Ok(install_success_message(&manifest, "установлен из GitHub"))
     }
 
-    fn release_package(
-        &self,
-        github: &GitHub,
-        release: &ReleaseInfo,
-        expected_id: Option<&str>,
-        expected_version: &Version,
-    ) -> Result<Vec<u8>> {
+    fn release_package(&self, github: &GitHub, release: &ReleaseInfo, expected_id: Option<&str>) -> Result<Vec<u8>> {
         let asset = pick_module_asset(release, expected_id.unwrap_or(""))?;
-        let expected = fetch_expected_checksum(github, release, &asset.name)?;
+        let expected = crate::github::fetch_expected_checksum(github, release, &asset.name)?;
         let bytes = github
             .download_asset(&asset.browser_download_url, MAX_PACKAGE_BYTES)
             .with_context(|| format!("Не удалось скачать пакет {}", asset.name))?;
         verify_checksum(&bytes, &expected, &asset.name)?;
-        let _ = expected_version;
         Ok(bytes)
     }
 
-    /// Downloads and installs the latest release of a module repository.
-    /// When `current` is set and the latest release is not newer, returns UpToDate.
-    fn install_release_internal(
-        &self,
-        repo: &str,
-        expected_id: Option<&str>,
-        current: Option<&Version>,
-        preloaded_release: Option<&ReleaseInfo>,
-    ) -> Result<crate::models::Manifest> {
+    fn install_release_internal(&self, repo: &str, expected_id: Option<&str>, preloaded_release: Option<&ReleaseInfo>) -> Result<Manifest> {
         let config = self.config_snapshot();
         let github = GitHub::new(Some(&config.github_token));
         let release = match preloaded_release {
@@ -718,27 +647,15 @@ impl HubService {
             None => github.latest_release(repo)?,
         };
         let version = release_version(&release)?;
-        if let Some(current) = current {
-            if version <= *current {
-                bail!("__UP_TO_DATE__");
-            }
-        }
-        let bytes = self.release_package(&github, &release, expected_id, &version)?;
-        let manifest = self.install_bytes_internal(&bytes, expected_id, Some(&version), Some(repo), None, false)?;
-        Ok(manifest)
+        let bytes = self.release_package(&github, &release, expected_id)?;
+        self.install_bytes_internal(&bytes, expected_id, Some(&version), Some(repo), false)
     }
 
-    fn update_from_release_internal(
-        &self,
-        repo: &str,
-        installed: &crate::package::InstalledModule,
-        release: &ReleaseInfo,
-        version: &Version,
-    ) -> Result<crate::models::Manifest> {
+    fn update_from_release_internal(&self, repo: &str, installed: &crate::package::InstalledModule, release: &ReleaseInfo, version: &Version) -> Result<Manifest> {
         let config = self.config_snapshot();
         let github = GitHub::new(Some(&config.github_token));
-        let bytes = self.release_package(&github, release, Some(&installed.manifest.id), version)?;
-        self.install_bytes_internal(&bytes, Some(&installed.manifest.id), Some(version), Some(repo), None, false)
+        let bytes = self.release_package(&github, release, Some(&installed.manifest.id))?;
+        self.install_bytes_internal(&bytes, Some(&installed.manifest.id), Some(version), Some(repo), false)
     }
 
     fn install_bytes_internal(
@@ -747,9 +664,8 @@ impl HubService {
         expected_id: Option<&str>,
         expected_version: Option<&Version>,
         repo_override: Option<&str>,
-        force_enabled: Option<bool>,
         silent: bool,
-    ) -> Result<crate::models::Manifest> {
+    ) -> Result<Manifest> {
         let _install_guard = self.install_lock.lock();
         let prepared = prepare_package(&self.paths, bytes, expected_id)?;
         let manifest = prepared.manifest.clone();
@@ -772,42 +688,84 @@ impl HubService {
             );
         }
 
-        let target = self.paths.module_dir(&manifest.id);
-        let backup = self.paths.modules_dir.join(format!("{}.backup", manifest.id));
+        let id = manifest.id.clone();
+        let data_dir = self.paths.module_data_dir_for(&id);
+        let log_path = self.paths.module_log_file(&id);
+        let existing = self.installed(&id)?;
+        let was_enabled = self.config.lock().enabled.get(&id).copied();
+        let mut reverted_existing = false;
+
+        if let Some(existing_module) = &existing {
+            let existing_kind = existing_module.manifest.kind.clone();
+            let existing_enabled = was_enabled.unwrap_or(existing_kind == KIND_PROGRAM);
+            if existing_kind == KIND_PROGRAM {
+                let _ = self.runner.stop_program(&id);
+            } else if existing_enabled {
+                let action = if existing_kind == KIND_TWEAK { LifecycleAction::Revert } else { LifecycleAction::Uninstall };
+                if let Err(error) = self.runner.run_hook(&existing_module.manifest, action, &existing_module.dir, &data_dir, &log_path) {
+                    prepared.discard();
+                    let message = format!(
+                        "Не удалось отменить предыдущую версию модуля «{}» перед заменой: {error:#}",
+                        existing_module.manifest.name
+                    );
+                    self.runner.set_error(&id, message.clone());
+                    self.events.refresh();
+                    bail!(message);
+                }
+                reverted_existing = true;
+            }
+        }
+
+        let target = self.paths.module_dir(&id);
+        let backup = self.paths.modules_dir.join(format!("{id}.backup"));
         if backup.exists() {
             let _ = fs::remove_dir_all(&backup);
         }
-        self.runtime.stop(&manifest.id);
         if target.exists() {
             if let Err(error) = fs::rename(&target, &backup) {
+                if reverted_existing {
+                    self.config.lock().enabled.insert(id.clone(), false);
+                    let _ = self.persist_config(&self.config.lock());
+                }
                 prepared.discard();
-                return Err(error).with_context(|| format!("Не удалось заменить установленный модуль {}", manifest.id));
+                self.events.refresh();
+                return Err(error).with_context(|| format!("Не удалось заменить установленный модуль {id}"));
             }
         }
         if let Err(error) = fs::rename(&prepared.staging_dir, &target) {
             if backup.exists() && !target.exists() {
                 let _ = fs::rename(&backup, &target);
             }
+            if reverted_existing {
+                self.config.lock().enabled.insert(id.clone(), false);
+                let _ = self.persist_config(&self.config.lock());
+            }
             prepared.discard();
-            return Err(error).with_context(|| format!("Не удалось установить модуль {}", manifest.id));
+            self.events.refresh();
+            return Err(error).with_context(|| format!("Не удалось установить модуль {id}"));
         }
         let _ = fs::remove_dir_all(&backup);
-        fs::create_dir_all(self.paths.module_data_dir_for(&manifest.id))?;
+        fs::create_dir_all(&data_dir)?;
 
         {
             let mut config = self.config.lock();
             if let Some(repo) = repo_override {
-                let normalized = normalize_repo(repo)?;
-                config.repo_overrides.insert(manifest.id.clone(), normalized);
+                config.repo_overrides.insert(id.clone(), normalize_repo(repo)?);
             }
-            let was_enabled = config.enabled.get(&manifest.id).copied();
-            let enabled = force_enabled.unwrap_or_else(|| was_enabled.unwrap_or(true));
-            config.enabled.insert(manifest.id.clone(), enabled);
-            let normalized = normalize_settings(&manifest, config.module_settings.get(&manifest.id));
-            config.module_settings.insert(manifest.id.clone(), normalized);
+            let enabled = if manifest.kind == KIND_PROGRAM {
+                was_enabled.unwrap_or(true)
+            } else {
+                false
+            };
+            config.enabled.insert(id.clone(), enabled);
             self.persist_config(&config)?;
         }
-        self.available_updates.lock().remove(&manifest.id);
+        self.available_updates.lock().remove(&id);
+        self.runner.clear_error(&id);
+        append_hub_log(
+            &self.paths,
+            &format!("Установлен модуль {id} {version} (kind={}): {}", manifest.kind, if reverted_existing { "предыдущая версия отменена" } else { "новая установка/обновление" }),
+        );
         if !silent {
             self.events.refresh();
         }
@@ -817,28 +775,40 @@ impl HubService {
     fn uninstall_module(&self, id: &str) -> Result<String> {
         ensure_valid_id(id)?;
         let _install_guard = self.install_lock.lock();
-        let installed = self
-            .installed(id)?
-            .ok_or_else(|| anyhow!("Модуль не установлен"))?;
-        self.runtime.stop(id);
+        let installed = self.installed(id)?.ok_or_else(|| anyhow!("Модуль не установлен"))?;
+        let data_dir = self.paths.module_data_dir_for(id);
+        let log_path = self.paths.module_log_file(id);
+        let enabled = self.config.lock().enabled.get(id).copied().unwrap_or(installed.manifest.kind == KIND_PROGRAM);
+        if installed.manifest.kind == KIND_PROGRAM {
+            let _ = self.runner.stop_program(id);
+        } else if enabled {
+            let action = if installed.manifest.kind == KIND_TWEAK { LifecycleAction::Revert } else { LifecycleAction::Uninstall };
+            if let Err(error) = self.runner.run_hook(&installed.manifest, action, &installed.dir, &data_dir, &log_path) {
+                let message = format!("Не удалось отменить изменения перед удалением модуля «{}»: {error:#}", installed.manifest.name);
+                self.runner.set_error(id, message.clone());
+                self.events.refresh();
+                bail!(message);
+            }
+        }
         let target = self.paths.module_dir(id);
         if target.exists() {
             fs::remove_dir_all(&target).with_context(|| format!("Не удалось удалить файлы модуля {}", installed.manifest.name))?;
         }
-        let _ = fs::remove_dir_all(self.paths.module_data_dir_for(id));
+        let _ = fs::remove_dir_all(&data_dir);
         {
             let mut config = self.config.lock();
             config.enabled.remove(id);
-            config.module_settings.remove(id);
             config.repo_overrides.remove(id);
             self.persist_config(&config)?;
         }
         self.available_updates.lock().remove(id);
+        self.runner.clear_error(id);
         self.events.refresh();
         Ok(format!("Модуль «{}» удалён", installed.manifest.name))
     }
 
     fn set_module_enabled(&self, id: &str, enabled: bool) -> Result<String> {
+        let _install_guard = self.install_lock.lock();
         let installed = self.require_installed(id)?;
         if enabled && !is_compatible(&installed.manifest, HUB_VERSION) {
             bail!(
@@ -846,183 +816,116 @@ impl HubService {
                 installed.manifest.min_hub_version.as_deref().unwrap_or("?")
             );
         }
-        if !enabled {
-            self.runtime.stop(id);
+        let kind = installed.manifest.kind.as_str();
+        let current = self.config.lock().enabled.get(id).copied().unwrap_or(kind == KIND_PROGRAM);
+
+        if kind == KIND_PROGRAM {
+            if !enabled {
+                let _ = self.runner.stop_program(id);
+            }
+            {
+                let mut config = self.config.lock();
+                config.enabled.insert(id.to_string(), enabled);
+                self.persist_config(&config)?;
+            }
+            self.runner.clear_error(id);
+            self.events.refresh();
+            return Ok(if enabled {
+                format!("Модуль «{}» включён", installed.manifest.name)
+            } else {
+                format!("Модуль «{}» отключён", installed.manifest.name)
+            });
         }
-        {
-            let mut config = self.config.lock();
-            config.enabled.insert(id.to_string(), enabled);
-            self.persist_config(&config)?;
+
+        if enabled == current {
+            if self.runner.last_error(id).is_some() {
+                self.runner.clear_error(id);
+                self.events.refresh();
+            }
+            return Ok(match (kind, enabled) {
+                (KIND_TWEAK, true) => "Твик уже применён".into(),
+                (KIND_TWEAK, false) => "Твик уже отменён".into(),
+                (KIND_DRIVER, true) => "Драйвер уже установлен".into(),
+                _ => "Драйвер уже удалён".into(),
+            });
         }
-        self.events.refresh();
-        Ok(if enabled {
-            format!("Модуль «{}» включён", installed.manifest.name)
-        } else {
-            format!("Модуль «{}» отключён", installed.manifest.name)
-        })
+
+        let action = match (kind, enabled) {
+            (KIND_TWEAK, true) => LifecycleAction::Apply,
+            (KIND_TWEAK, false) => LifecycleAction::Revert,
+            (KIND_DRIVER, true) => LifecycleAction::Install,
+            (KIND_DRIVER, false) => LifecycleAction::Uninstall,
+            _ => bail!("Неподдерживаемый тип модуля"),
+        };
+        let data_dir = self.paths.module_data_dir_for(id);
+        let log_path = self.paths.module_log_file(id);
+        match self.runner.run_hook(&installed.manifest, action, &installed.dir, &data_dir, &log_path) {
+            Ok(output) => {
+                {
+                    let mut config = self.config.lock();
+                    config.enabled.insert(id.to_string(), enabled);
+                    self.persist_config(&config)?;
+                }
+                self.runner.clear_error(id);
+                self.events.refresh();
+                let base = match (kind, enabled) {
+                    (KIND_TWEAK, true) => "Твик применён",
+                    (KIND_TWEAK, false) => "Твик отменён",
+                    (KIND_DRIVER, true) => "Драйвер установлен",
+                    _ => "Драйвер удалён",
+                };
+                Ok(if output.trim().is_empty() { base.to_string() } else { format!("{base}: {}", output.trim()) })
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                self.runner.set_error(id, message.clone());
+                self.events.refresh();
+                Err(anyhow!(message))
+            }
+        }
     }
 
-    fn module_setup(&self, id: &str) -> Result<(Config, crate::package::InstalledModule, Value)> {
-        ensure_valid_id(id)?;
-        let config = self.config_snapshot();
-        let installed = self
-            .installed(id)?
-            .ok_or_else(|| anyhow!("Модуль не установлен"))?;
+    fn start_module(&self, id: &str) -> Result<String> {
+        let installed = self.require_installed(id)?;
+        if installed.manifest.kind != KIND_PROGRAM {
+            bail!("Запускать можно только модули вида program. Твики применяются, а драйверы устанавливаются соответствующими кнопками.");
+        }
         if !is_compatible(&installed.manifest, HUB_VERSION) {
-            bail!(
-                "Модуль требует DopeHub {} или новее. Текущая версия — {HUB_VERSION}. Обновите хаб.",
-                installed.manifest.min_hub_version.as_deref().unwrap_or("?")
-            );
+            bail!("Модуль несовместим с текущей версией DopeHub.");
         }
-        let settings = serde_json::to_value(normalize_settings(&installed.manifest, config.module_settings.get(id)))?;
-        Ok((config, installed, settings))
-    }
-
-    fn ensure_enabled(&self, id: &str, config: &Config) -> Result<()> {
-        if !config.enabled.get(id).copied().unwrap_or(true) {
-            bail!("Модуль отключён. Включите его, чтобы продолжить.");
+        if !self.config.lock().enabled.get(id).copied().unwrap_or(true) {
+            bail!("Модуль отключён. Включите его, чтобы запустить.");
         }
-        Ok(())
-    }
-
-    fn module_panel(&self, id: &str) -> Result<Value> {
-        let (config, installed, settings) = self.module_setup(id)?;
-        self.ensure_enabled(id, &config)?;
-        let value = self.runtime.call(
-            &installed.manifest,
-            &installed.dir,
-            &settings,
-            &self.paths.module_data_dir_for(id),
-            &self.paths.module_log_file(id),
-            "getPanel",
-            json!({}),
-            Duration::from_millis(installed.manifest.timeout()),
-        )?;
-        normalize_panel(value)
-    }
-
-    fn run_module_action(&self, id: &str, action_id: &str, inputs: Value) -> Result<ActionResponse> {
-        let (config, installed, settings) = self.module_setup(id)?;
-        self.ensure_enabled(id, &config)?;
-        let action = installed
-            .manifest
-            .actions
-            .iter()
-            .find(|action| action.id == action_id)
-            .ok_or_else(|| anyhow!("У модуля нет действия «{action_id}»"))?
-            .clone();
-        let provided: Map<String, Value> = match inputs {
-            Value::Object(map) => map,
-            Value::Null => Map::new(),
-            _ => bail!("Некорректные параметры действия"),
-        };
-        let inputs = build_action_inputs(&action, &provided)?;
-        let timeout = Duration::from_millis(installed.manifest.timeout());
-        let outcome = self.runtime.call(
-            &installed.manifest,
-            &installed.dir,
-            &settings,
-            &self.paths.module_data_dir_for(id),
-            &self.paths.module_log_file(id),
-            "runAction",
-            json!({ "action": action.id, "inputs": Value::Object(inputs) }),
-            timeout,
-        )?;
-        if outcome.to_string().len() > MAX_PANEL_BYTES {
-            bail!("Модуль вернул слишком большой ответ");
+        let data_dir = self.paths.module_data_dir_for(id);
+        let log_path = self.paths.module_log_file(id);
+        match self.runner.launch_program(&installed.manifest, &installed.dir, &data_dir, &log_path) {
+            Ok(message) => {
+                self.runner.clear_error(id);
+                self.events.refresh();
+                Ok(message)
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                self.runner.set_error(id, message.clone());
+                self.events.refresh();
+                Err(anyhow!(message))
+            }
         }
-        let message = match &outcome {
-            Value::String(text) => Some(truncate(text, 500)),
-            Value::Object(map) => map
-                .get("message")
-                .and_then(Value::as_str)
-                .map(|text| truncate(text, 500)),
-            _ => None,
-        };
-        let (panel, panel_error) = match self.runtime.call(
-            &installed.manifest,
-            &installed.dir,
-            &settings,
-            &self.paths.module_data_dir_for(id),
-            &self.paths.module_log_file(id),
-            "getPanel",
-            json!({}),
-            timeout,
-        ) {
-            Ok(value) => match normalize_panel(value) {
-                Ok(panel) => (Some(panel), None),
-                Err(error) => (None, Some(format!("{error:#}"))),
-            },
-            Err(error) => (None, Some(format!("{error:#}"))),
-        };
-        self.events.refresh();
-        Ok(ActionResponse {
-            message: Some(message.unwrap_or_else(|| format!("Действие «{}» выполнено", action.label))),
-            panel,
-            panel_error,
-        })
-    }
-
-    fn save_module_setting(&self, id: &str, key: &str, value: Value) -> Result<String> {
-        let installed = self.require_installed(id)?;
-        let field = installed
-            .manifest
-            .settings
-            .iter()
-            .find(|f| f.key == key)
-            .ok_or_else(|| anyhow!("У модуля нет настройки «{key}»"))?;
-        let normalized = validate_and_normalize_field(field, &value).map_err(|e| anyhow!(e))?;
-        let settings_value = {
-            let mut config = self.config.lock();
-            config.module_settings.entry(id.to_string()).or_default().insert(key.to_string(), normalized);
-            let normalized_all = normalize_settings(&installed.manifest, config.module_settings.get(id));
-            self.persist_config(&config)?;
-            serde_json::to_value(normalized_all)?
-        };
-        self.runtime.notify_settings(id, &settings_value);
-        self.events.refresh();
-        Ok("Сохранено".into())
-    }
-
-    fn reset_module_settings(&self, id: &str) -> Result<String> {
-        let installed = self.require_installed(id)?;
-        let settings_value = {
-            let mut config = self.config.lock();
-            config.module_settings.remove(id);
-            let defaults = normalize_settings(&installed.manifest, None);
-            let value = serde_json::to_value(&defaults)?;
-            config.module_settings.insert(id.to_string(), defaults);
-            self.persist_config(&config)?;
-            value
-        };
-        self.runtime.notify_settings(id, &settings_value);
-        self.events.refresh();
-        Ok("Настройки сброшены к значениям по умолчанию".into())
     }
 
     fn stop_module(&self, id: &str) -> Result<String> {
         let installed = self.require_installed(id)?;
-        let stopped = self.runtime.stop(id);
-        self.events.refresh();
-        Ok(if stopped {
-            format!("Модуль «{}» остановлен", installed.manifest.name)
+        if installed.manifest.kind != KIND_PROGRAM {
+            bail!("Останавливать можно только программы.");
+        }
+        let stopped = self.runner.stop_program(id)?;
+        if stopped {
+            self.runner.clear_error(id);
+            self.events.refresh();
+            Ok(format!("Модуль «{}» остановлен", installed.manifest.name))
         } else {
-            format!("Модуль «{}» уже остановлен", installed.manifest.name)
-        })
-    }
-
-    fn start_module(&self, id: &str) -> Result<String> {
-        let (config, installed, settings) = self.module_setup(id)?;
-        self.ensure_enabled(id, &config)?;
-        self.runtime.start(
-            &installed.manifest,
-            &installed.dir,
-            settings,
-            &self.paths.module_data_dir_for(id),
-            &self.paths.module_log_file(id),
-        )?;
-        self.events.refresh();
-        Ok(format!("Модуль «{}» запущен", installed.manifest.name))
+            Ok(format!("Модуль «{}» не запущен", installed.manifest.name))
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1054,8 +957,19 @@ impl HubService {
             return Ok(format!("У модуля «{}» уже последняя версия ({current})", installed.manifest.name));
         }
         let before = current.to_string();
+        let was_enabled = config.enabled.get(id).copied().unwrap_or(installed.manifest.kind == KIND_PROGRAM);
+        let kind = installed.manifest.kind.clone();
         let manifest = self.update_from_release_internal(&repo, &installed, &release, &version)?;
-        Ok(format!("Модуль «{}» обновлён: {before} → {}", manifest.name, manifest.version))
+        let mut message = format!("Модуль «{}» обновлён: {before} → {}", manifest.name, manifest.version);
+        if kind == KIND_PROGRAM {
+            if was_enabled && self.runner.runtime_info(id).process != "running" {
+                // If it was running before the update it was stopped by install; tell the user.
+                message.push_str(". Если программа была запущена, запустите её снова");
+            }
+        } else if was_enabled {
+            message.push_str(". Предыдущая версия отменена; примените новую версию заново");
+        }
+        Ok(message)
     }
 
     fn update_all_modules(&self) -> Result<String> {
@@ -1066,37 +980,8 @@ impl HubService {
         let mut updated = 0usize;
         let mut errors = Vec::new();
         for id in ids {
-            match self.installed(&id) {
-                Ok(Some(installed)) => {
-                    let Some(repo) = self.resolve_repo(&id) else {
-                        errors.push(format!("{}: не указан репозиторий", installed.manifest.name));
-                        continue;
-                    };
-                    let current = match installed.manifest.version_parsed() {
-                        Ok(version) => version,
-                        Err(error) => {
-                            errors.push(format!("{}: {error}", installed.manifest.name));
-                            continue;
-                        }
-                    };
-                    let config = self.config_snapshot();
-                    let github = GitHub::new(Some(&config.github_token));
-                    match github.latest_release(&repo).and_then(|release| {
-                        let version = release_version(&release)?;
-                        if version <= current {
-                            self.available_updates.lock().remove(&id);
-                            return Ok(None);
-                        }
-                        self.update_from_release_internal(&repo, &installed, &release, &version).map(Some)
-                    }) {
-                        Ok(Some(_)) => updated += 1,
-                        Ok(None) => {}
-                        Err(error) => errors.push(format!("{}: {error:#}", installed.manifest.name)),
-                    }
-                }
-                Ok(None) => {
-                    self.available_updates.lock().remove(&id);
-                }
+            match self.update_module_command(&id) {
+                Ok(_) => updated += 1,
                 Err(error) => errors.push(format!("{id}: {error:#}")),
             }
         }
@@ -1135,7 +1020,6 @@ impl HubService {
         let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
         let mut hub_available_now = false;
 
-        // ---- Hub ----------------------------------------------------------
         if config.hub_repo.trim().is_empty() {
             *self.hub_update.lock() = HubUpdateRuntime::disabled();
         } else {
@@ -1168,12 +1052,10 @@ impl HubService {
                 Ok((runtime, available)) => {
                     checked_ok += 1;
                     hub_available_now = available;
-                    {
-                        let mut guard = self.hub_update.lock();
-                        let existing_ready = guard.state == "ready" && guard.ready_path.as_ref().is_some_and(|p| p.exists());
-                        if !existing_ready {
-                            *guard = runtime;
-                        }
+                    let mut guard = self.hub_update.lock();
+                    let existing_ready = guard.state == "ready" && guard.ready_path.as_ref().is_some_and(|p| p.exists());
+                    if !existing_ready {
+                        *guard = runtime;
                     }
                 }
                 Err(error) => {
@@ -1193,7 +1075,6 @@ impl HubService {
             }
         }
 
-        // ---- Modules ------------------------------------------------------
         let installed = scan_installed(&self.paths);
         let catalog = self.merged_catalog();
         for module in &installed {
@@ -1225,7 +1106,11 @@ impl HubService {
             };
             checked_ok += 1;
             if version > current {
-                if config.auto_update_modules {
+                let enabled = config.enabled.get(id).copied().unwrap_or(module.manifest.kind == KIND_PROGRAM);
+                // Never run hooks of an applied tweak/driver automatically: they may
+                // require UAC and change Windows. Such updates stay available manually.
+                let may_auto_apply = module.manifest.kind == KIND_PROGRAM || !enabled;
+                if config.auto_update_modules && may_auto_apply {
                     match self.update_from_release_internal(&repo, module, &release, &version) {
                         Ok(manifest) => {
                             auto_updated += 1;
@@ -1246,14 +1131,12 @@ impl HubService {
             }
         }
 
-        // ---- Persist timestamp -------------------------------------------
         {
             let mut guard = self.config.lock();
             guard.last_update_check = Some(now);
             self.persist_config(&guard)?;
         }
 
-        // ---- Automatic hub update ----------------------------------------
         if automatic && hub_available_now && config.auto_update_hub && self.hub_update.lock().state == "available" {
             match self.install_hub_update_inner() {
                 Ok(_) => match self.apply_hub_update_inner() {
@@ -1285,6 +1168,9 @@ impl HubService {
         let mut parts = vec![format!("Проверка завершена. Доступно обновлений: {total_available}.")];
         if auto_updated > 0 {
             parts.push(format!("Автоматически обновлено модулей: {auto_updated}."));
+        }
+        if available_modules > 0 {
+            parts.push("Активные твики и драйверы обновляются вручную — откройте «Обновления».".into());
         }
         if !errors.is_empty() {
             parts.push(format!("Не удалось проверить источников: {}.", errors.len()));
@@ -1351,7 +1237,7 @@ impl HubService {
                 .download_asset(&checksum_url, MAX_TEXT_ASSET_BYTES)
                 .context("Не удалось скачать SHA256SUMS.txt обновления")?;
             let checksum_text = String::from_utf8_lossy(&checksum_bytes);
-            let expected = checksum_for(&checksum_text, &asset_name)
+            let expected = crate::github::checksum_for(&checksum_text, &asset_name)
                 .ok_or_else(|| anyhow!("В SHA256SUMS.txt нет контрольной суммы для {asset_name}."))?;
             let bytes = github.download_asset(&download_url, MAX_HUB_BYTES).context("Не удалось скачать DopeHub.exe")?;
             verify_checksum(&bytes, &expected, &asset_name)?;
@@ -1365,10 +1251,8 @@ impl HubService {
         })();
         if let Err(error) = &download {
             self.set_hub_download_error(format!("{error:#}"));
-            self.events.refresh();
-        } else {
-            self.events.refresh();
         }
+        self.events.refresh();
         download.map_err(|error| anyhow!("{error:#}"))
     }
 
@@ -1412,25 +1296,13 @@ impl HubService {
         }
         command.spawn().context("Не удалось запустить помощник обновления")?;
         self.exit_requested.store(true, Ordering::SeqCst);
-        {
-            let mut guard = self.hub_update.lock();
-            guard.error = None;
-        }
+        self.hub_update.lock().error = None;
         Ok("Перезапуск DopeHub для применения обновления…".into())
     }
 
     // -----------------------------------------------------------------------
-    // Misc helpers exposed to UI
+    // Misc helpers
     // -----------------------------------------------------------------------
-
-    fn open_external(&self, url: &str) -> Result<()> {
-        let url = url.trim();
-        if url.len() > 2_000 || !(url.starts_with("https://") || url.starts_with("http://")) || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            bail!("Недопустимая ссылка");
-        }
-        open::that(url).context("Не удалось открыть ссылку в браузере")?;
-        Ok(())
-    }
 
     fn open_guide(&self) -> Result<String> {
         let dir = &self.paths.guide_dir;
@@ -1444,13 +1316,23 @@ impl HubService {
     }
 
     pub fn shutdown(&self) {
-        self.runtime.stop_all();
+        self.runner.shutdown();
     }
 }
 
 // ---------------------------------------------------------------------------
 // Free helpers
 // ---------------------------------------------------------------------------
+
+fn install_success_message(manifest: &Manifest, verb: &str) -> String {
+    let mut message = format!("Модуль «{}» {verb}", manifest.name);
+    if manifest.kind == KIND_TWEAK {
+        message.push_str(". Твик установлен, но ещё не применён — нажмите «Применить».");
+    } else if manifest.kind == KIND_DRIVER {
+        message.push_str(". Файлы драйвера установлены; нажмите «Установить драйвер» для регистрации в Windows.");
+    }
+    message
+}
 
 fn initial_hub_update(config: &Config) -> HubUpdateRuntime {
     if config.hub_repo.trim().is_empty() {
@@ -1517,7 +1399,7 @@ fn load_catalog_cache(paths: &AppPaths) -> (Vec<CatalogEntry>, CatalogStatus) {
     }
 }
 
-fn resolve_repo(config: &Config, manifest: Option<&crate::models::Manifest>, catalog: Option<&CatalogEntry>) -> Option<String> {
+fn resolve_repo(config: &Config, manifest: Option<&Manifest>, catalog: Option<&CatalogEntry>) -> Option<String> {
     let id = manifest.map(|m| m.id.as_str()).or_else(|| catalog.map(|e| e.id.as_str())).unwrap_or("");
     let candidates = [
         config.repo_overrides.get(id).cloned().unwrap_or_default(),
@@ -1559,29 +1441,22 @@ fn truncate(value: &str, max_chars: usize) -> String {
     }
 }
 
-fn normalize_panel(value: Value) -> Result<Value> {
-    let Value::Object(ref map) = value else {
-        bail!("Модуль вернул некорректную панель: ожидается объект с полем blocks");
-    };
-    let Some(Value::Array(blocks)) = map.get("blocks") else {
-        bail!("Модуль вернул некорректную панель: ожидается массив blocks");
-    };
-    if blocks.len() > 24 {
-        bail!("Модуль вернул слишком много блоков панели (лимит 24)");
+fn open_external(url: &str) -> Result<()> {
+    let url = url.trim();
+    if url.len() > 2_000 || !(url.starts_with("https://") || url.starts_with("http://")) || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("Недопустимая ссылка");
     }
-    if serde_json::to_string(&value)?.len() > MAX_PANEL_BYTES {
-        bail!("Панель модуля слишком большая (лимит 512 КБ)");
-    }
-    Ok(value)
+    open::that(url).context("Не удалось открыть ссылку в браузере")?;
+    Ok(())
 }
 
-fn open_folder(path: &Path, what: &str) -> Result<()> {
+fn open_folder(path: &std::path::Path, what: &str) -> Result<()> {
     fs::create_dir_all(path)?;
     open::that(path).with_context(|| format!("Не удалось открыть {what}"))?;
     Ok(())
 }
 
-fn open_path(path: &Path, what: &str) -> Result<()> {
+fn open_path(path: &std::path::Path, what: &str) -> Result<()> {
     open::that(path).with_context(|| format!("Не удалось открыть {what}"))?;
     Ok(())
 }
@@ -1589,10 +1464,10 @@ fn open_path(path: &Path, what: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::github::sha256_hex;
     use std::collections::HashMap;
     use std::io::{Cursor, Read, Write};
     use std::net::TcpListener;
+    use serde_json::json;
     use tempfile::TempDir;
     use zip::write::SimpleFileOptions;
 
@@ -1618,9 +1493,7 @@ mod tests {
                             let routes = routes_thread.clone();
                             thread::spawn(move || serve_connection(stream, routes));
                         }
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(8));
-                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(8)),
                         Err(_) => break,
                     }
                 }
@@ -1661,15 +1534,10 @@ mod tests {
         }
         let request_line = String::from_utf8_lossy(&buffer).lines().next().unwrap_or("").to_string();
         let path = request_line.split_whitespace().nth(1).unwrap_or("/").split('?').next().unwrap_or("/").to_string();
-        let response = routes.lock().get(&path).cloned().unwrap_or_else(|| (404, "text/plain".into(), b"not found".to_vec()));
-        let (status, content_type, body) = response;
-        let reason = match status {
-            200 => "OK",
-            404 => "Not Found",
-            _ => "Error",
-        };
+        let (status, content_type, body) = routes.lock().get(&path).cloned().unwrap_or_else(|| (404, "text/plain".into(), b"not found".to_vec()));
         let header = format!(
-            "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            if status == 200 { "OK" } else { "Error" },
             body.len()
         );
         let _ = stream.write_all(header.as_bytes());
@@ -1682,8 +1550,7 @@ mod tests {
         {
             let mut writer = zip::ZipWriter::new(&mut cursor);
             for (name, data) in entries {
-                let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-                writer.start_file(*name, options).unwrap();
+                writer.start_file(*name, SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)).unwrap();
                 writer.write_all(data).unwrap();
             }
             writer.finish().unwrap();
@@ -1691,94 +1558,107 @@ mod tests {
         cursor.into_inner()
     }
 
-    fn remote_module_package(version: &str) -> Vec<u8> {
-        let manifest = json!({
-            "schemaVersion": 1,
-            "id": "com.example.remote",
-            "name": "Remote Test Module",
-            "version": version,
-            "summary": "Mock GitHub module",
-            "runtime": { "command": "node", "args": ["backend/index.cjs"] },
-            "timeoutMs": 6000,
-            "settings": [
-                { "key": "greeting", "type": "text", "label": "Приветствие", "default": "Привет" }
-            ],
-            "actions": [
-                { "id": "echo", "label": "Эхо", "inputs": [{ "key": "text", "type": "text", "label": "Текст" }] }
-            ]
-        });
-        let backend = format!(
+    fn tweak_scripts(version: &str) -> String {
+        format!(
             r#"
-const readline = require('node:readline');
-const VERSION = '{version}';
-let settings = {{}};
-function send(message) {{ process.stdout.write(JSON.stringify(message) + '\n'); }}
-function panel() {{
-  return {{ blocks: [
-    {{ type: 'stats', items: [{{ label: 'greeting', value: String(settings.greeting) + ':' + VERSION }}] }},
-    {{ type: 'callout', tone: 'info', title: 'version', text: VERSION }}
-  ] }};
-}}
-const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
-process.stdin.on('end', () => process.exit(0));
-rl.on('line', (line) => {{
-  const message = JSON.parse(line);
-  if (message.id === undefined) {{
-    if (message.method === 'settingsChanged') settings = message.params.settings;
-    return;
-  }}
-  try {{
-    let result = null;
-    if (message.method === 'initialize') {{ settings = message.params.settings; require('node:fs').mkdirSync(message.params.module.dataDir, {{ recursive: true }}); result = {{ ready: true }}; }}
-    else if (message.method === 'ping') result = {{ pong: true }};
-    else if (message.method === 'call' && message.params.method === 'getPanel') result = panel();
-    else if (message.method === 'call' && message.params.method === 'runAction') result = {{ message: 'echo:' + String(message.params.params.inputs.text) }};
-    else if (message.method === 'shutdown') {{ send({{ jsonrpc: '2.0', id: message.id, result: {{ ok: true }} }}); setTimeout(() => process.exit(0), 10); return; }}
-    else throw new Error('unknown method');
-    send({{ jsonrpc: '2.0', id: message.id, result }});
-  }} catch (error) {{
-    send({{ jsonrpc: '2.0', id: message.id, error: {{ code: -32601, message: error.message }} }});
-  }}
-}});
+const fs = require('node:fs'), path = require('node:path');
+const action = process.argv[2];
+const dir = process.env.DOPE_HUB_DATA_DIR;
+fs.mkdirSync(dir, {{ recursive: true }});
+const stateFile = path.join(dir, 'state.json');
+const historyFile = path.join(dir, 'history.log');
+fs.appendFileSync(historyFile, action + ' {version}\n');
+fs.writeFileSync(stateFile, JSON.stringify({{ action, version: '{version}' }}));
+console.log('{version} ' + action + ' done');
 "#,
             version = version
-        );
-        zip_package(&[("module.json", manifest.to_string().as_bytes()), ("backend/index.cjs", backend.as_bytes())])
+        )
     }
 
-    fn publish_module_release(server: &MockServer, repo: &str, version: &str, package: &[u8], bad_checksum: bool) {
-        let asset_name = format!("com.example.remote-{version}.dhmod");
-        let download_path = format!("/downloads/{asset_name}");
-        let checksum = if bad_checksum { "0".repeat(64) } else { sha256_hex(package) };
-        let checksum_text = format!("{checksum} *{asset_name}\n");
+    fn driver_scripts(version: &str) -> String {
+        format!(
+            r#"
+const fs = require('node:fs'), path = require('node:path');
+const action = process.argv[2];
+const dir = process.env.DOPE_HUB_DATA_DIR;
+fs.mkdirSync(dir, {{ recursive: true }});
+fs.writeFileSync(path.join(dir, 'driver.json'), JSON.stringify({{ installed: action === 'install', version: '{version}' }}));
+console.log('driver {version} ' + action + ' done');
+"#,
+            version = version
+        )
+    }
+
+    fn test_package(id: &str, kind: &str, version: &str) -> Vec<u8> {
+        let manifest = match kind {
+            KIND_PROGRAM => json!({
+                "schemaVersion": 2, "id": id, "name": "Test Program", "version": version, "kind": "program",
+                "summary": "Mock external program", "repo": format!("example/{}", id.rsplit('.').next().unwrap()),
+                "run": { "command": "node", "args": ["-e", "setTimeout(() => {}, 30000)"] }
+            }),
+            KIND_TWEAK => json!({
+                "schemaVersion": 2, "id": id, "name": "Test Tweak", "version": version, "kind": "tweak",
+                "summary": "Mock Windows tweak", "repo": format!("example/{}", id.rsplit('.').next().unwrap()),
+                "apply": { "command": "node", "args": ["hooks.cjs", "apply"] },
+                "revert": { "command": "node", "args": ["hooks.cjs", "revert"] }
+            }),
+            _ => json!({
+                "schemaVersion": 2, "id": id, "name": "Test Driver", "version": version, "kind": "driver",
+                "summary": "Mock driver", "repo": format!("example/{}", id.rsplit('.').next().unwrap()),
+                "install": { "command": "node", "args": ["hooks.cjs", "install"], "elevation": "none" },
+                "uninstall": { "command": "node", "args": ["hooks.cjs", "uninstall"], "elevation": "none" }
+            }),
+        };
+        let manifest_text = manifest.to_string();
+        let script = if kind == KIND_DRIVER { driver_scripts(version) } else if kind == KIND_TWEAK { tweak_scripts(version) } else { String::new() };
+        let mut entries: Vec<(&str, &[u8])> = vec![("module.json", manifest_text.as_bytes())];
+        if !script.is_empty() {
+            entries.push(("hooks.cjs", script.as_bytes()));
+        }
+        zip_package(&entries)
+    }
+
+    fn publish_release(server: &MockServer, repo: &str, id: &str, version: &str, package: &[u8], bad_checksum: bool) {
+        let suffix = id.rsplit('.').next().unwrap();
+        let asset_name = format!("{id}-{version}.dhmod");
+        let download_path = format!("/downloads/{suffix}/{asset_name}");
+        let checksum_path = format!("/downloads/{suffix}/SHA256SUMS.txt");
+        let checksum = if bad_checksum { "0".repeat(64) } else { crate::github::sha256_hex(package) };
         server.route(&download_path, 200, "application/octet-stream", package.to_vec());
-        server.route("/downloads/SHA256SUMS.txt", 200, "text/plain", checksum_text.into_bytes());
+        server.route(&checksum_path, 200, "text/plain", format!("{checksum} *{asset_name}\n").into_bytes());
         let release = json!({
             "tag_name": format!("v{version}"),
             "name": format!("Release {version}"),
-            "body": format!("Изменения версии {version}"),
+            "body": format!("Changes in {version}"),
             "published_at": "2026-12-28T10:00:00Z",
             "assets": [
                 { "name": asset_name, "browser_download_url": server.url(&download_path), "size": package.len() },
-                { "name": "SHA256SUMS.txt", "browser_download_url": server.url("/downloads/SHA256SUMS.txt"), "size": 80 }
+                { "name": "SHA256SUMS.txt", "browser_download_url": server.url(&checksum_path), "size": 80 }
             ]
         });
         server.route(&format!("/repos/{repo}/releases/latest"), 200, "application/json", serde_json::to_vec(&release).unwrap());
     }
 
+    fn remote_catalog() -> Value {
+        json!({
+            "schemaVersion": 2,
+            "modules": [
+                { "id": "com.example.program", "name": "Test Program", "version": "1.0.0", "kind": "program", "summary": "Program", "repo": "example/program", "icon": "app-window", "accent": "#7DD3FC" },
+                { "id": "com.example.tweak", "name": "Test Tweak", "version": "1.0.0", "kind": "tweak", "summary": "Tweak", "repo": "example/tweak", "icon": "sliders", "accent": "#F6B44B" },
+                { "id": "com.example.driver", "name": "Test Driver", "version": "1.0.0", "kind": "driver", "summary": "Driver", "repo": "example/driver", "icon": "cpu", "accent": "#A78BFA", "elevated": true }
+            ]
+        })
+    }
+
     #[test]
-    fn end_to_end_install_update_settings_and_hub_download() {
+    fn end_to_end_external_modules_flow() {
         let sandbox = TempDir::new().unwrap();
         let paths = Arc::new(AppPaths::from_root(sandbox.path().join("hub-data")));
         let server = MockServer::start();
-        // These hooks are read by GitHub::new for every request. This is the only
-        // test in the binary that talks to the mock network, so process-wide env
-        // variables are safe here.
         std::env::set_var("DOPE_HUB_GITHUB_API", server.url(""));
         std::env::set_var("DOPE_HUB_RAW_BASE", server.url("/raw"));
 
-        let events = EventSink::new(|_| {});
-        let service = HubService::new(paths.clone(), events, Instant::now()).expect("service starts");
+        let service = HubService::new(paths.clone(), EventSink::new(|_| {}), Instant::now()).expect("service starts");
         service
             .save_config(ConfigPatch {
                 hub_repo: Some(String::new()),
@@ -1788,202 +1668,176 @@ rl.on('line', (line) => {{
             })
             .unwrap();
 
-        // First run installs both bundled demo modules without any network.
+        // Bundled demos are real external module kinds: a program and a reversible tweak.
         let initial = service.bootstrap().unwrap();
-        assert_eq!(initial.modules.len(), 2, "bundled demos must be present");
-        assert!(initial.modules.iter().all(|m| m.installed && m.enabled));
-        assert!(initial.modules.iter().any(|m| m.id == "com.dopehub.notes" && m.status == "idle"));
-        let config = service.config_snapshot();
-        assert!(config.seeded_demos);
-        assert!(paths.module_dir("com.dopehub.notes").join("module.json").is_file());
+        assert_eq!(initial.modules.len(), 2);
+        let demo_clock = initial.modules.iter().find(|m| m.id == "com.dopehub.clock").unwrap();
+        let demo_tweak = initial.modules.iter().find(|m| m.id == "com.dopehub.file-extensions").unwrap();
+        assert_eq!(demo_clock.kind, "program");
+        assert!(demo_clock.installed && demo_clock.enabled && demo_clock.status == "installed");
+        assert_eq!(demo_tweak.kind, "tweak");
+        assert!(demo_tweak.installed && !demo_tweak.enabled && demo_tweak.status == "installed");
+        // Remove seeded demos so they do not contact the mock server when their GitHub repos are configured.
+        service.uninstall_module("com.dopehub.clock").unwrap();
+        service.uninstall_module("com.dopehub.file-extensions").unwrap();
 
-        // Catalog + first module release.
-        let catalog = json!({
-            "schemaVersion": 1,
-            "modules": [{
-                "id": "com.example.remote",
-                "name": "Remote Test Module",
-                "version": "1.0.0",
-                "summary": "Mock GitHub module",
-                "description": "Устанавливается из локального mock-сервера GitHub API.",
-                "author": "Tests",
-                "category": "Тесты",
-                "icon": "flask",
-                "accent": "#A78BFA",
-                "repo": "example/remote",
-                "homepage": "https://example.test/remote"
-            }]
-        });
-        server.route("/raw/example/catalog/main/catalog.json", 200, "application/json", serde_json::to_vec(&catalog).unwrap());
-        let package_v1 = remote_module_package("1.0.0");
-        publish_module_release(&server, "example/remote", "1.0.0", &package_v1, false);
+        server.route("/raw/example/catalog/main/catalog.json", 200, "application/json", serde_json::to_vec(&remote_catalog()).unwrap());
+        let program_v1 = test_package("com.example.program", KIND_PROGRAM, "1.0.0");
+        let tweak_v1 = test_package("com.example.tweak", KIND_TWEAK, "1.0.0");
+        let driver_v1 = test_package("com.example.driver", KIND_DRIVER, "1.0.0");
+        publish_release(&server, "example/program", "com.example.program", "1.0.0", &program_v1, false);
+        publish_release(&server, "example/tweak", "com.example.tweak", "1.0.0", &tweak_v1, false);
+        publish_release(&server, "example/driver", "com.example.driver", "1.0.0", &driver_v1, false);
 
         service
-            .save_config(ConfigPatch {
-                catalog_repo: Some("example/catalog".into()),
-                catalog_branch: Some("main".into()),
-                auto_update_modules: Some(false),
-                ..ConfigPatch::default()
-            })
+            .save_config(ConfigPatch { catalog_repo: Some("example/catalog".into()), catalog_branch: Some("main".into()), ..ConfigPatch::default() })
             .unwrap();
-        assert!(service.refresh_catalog().unwrap().contains("1"));
+        assert!(service.refresh_catalog().unwrap().contains("3"));
         let state = service.bootstrap().unwrap();
-        assert_eq!(state.catalog.source, "github");
-        let remote = state.modules.iter().find(|m| m.id == "com.example.remote").expect("catalog module visible");
-        assert!(!remote.installed && remote.source == "github" && remote.repo == "example/remote");
-        assert_eq!(remote.status, "notInstalled");
+        let kinds: Vec<(String, String)> = state.modules.iter().map(|m| (m.id.clone(), m.kind.clone())).collect();
+        assert!(kinds.contains(&("com.example.tweak".into(), "tweak".into())));
+        assert!(kinds.contains(&("com.example.program".into(), "program".into())));
+        assert!(kinds.contains(&("com.example.driver".into(), "driver".into())));
 
-        service.install_module("com.example.remote").unwrap();
-        let installed = service.installed("com.example.remote").unwrap().expect("remote installed");
-        assert_eq!(installed.manifest.version, "1.0.0");
-        assert!(paths.module_dir("com.example.remote").join("backend/index.cjs").is_file());
-        assert!(service.config_snapshot().enabled["com.example.remote"]);
+        // Standalone program: install -> enabled, launch -> running, stop -> ready, uninstall.
+        service.install_module("com.example.program").unwrap();
+        let program = service.installed("com.example.program").unwrap().unwrap();
+        assert_eq!(program.manifest.kind, "program");
+        service.start_module("com.example.program").expect("program should start");
+        assert_eq!(service.runner.runtime_info("com.example.program").process, "running");
+        let state = service.bootstrap().unwrap();
+        assert_eq!(state.modules.iter().find(|m| m.id == "com.example.program").unwrap().status, "running");
+        service.stop_module("com.example.program").unwrap();
+        assert_eq!(service.runner.runtime_info("com.example.program").process, "stopped");
+        assert!(service.bootstrap().unwrap().modules.iter().find(|m| m.id == "com.example.program").unwrap().status == "installed");
 
-        // Settings are normalized and reach the backend; panel and action use real Node RPC.
-        service.save_module_setting("com.example.remote", "greeting", json!("Привет из теста")).unwrap();
-        assert!(service.save_module_setting("com.example.remote", "missing_key", json!("x")).is_err());
-        let panel = service.module_panel("com.example.remote").unwrap();
-        let panel_text = panel.to_string();
-        assert!(panel_text.contains("Привет из теста:1.0.0"), "unexpected panel: {panel_text}");
-        assert_eq!(service.runtime.info("com.example.remote").process, "running");
-        let action = service.run_module_action("com.example.remote", "echo", json!({ "text": "раз" })).unwrap();
-        assert!(action.message.unwrap_or_default().contains("echo:раз"));
-        assert!(service.run_module_action("com.example.remote", "missing", json!({})).is_err());
-        assert!(service.run_module_action("com.example.remote", "echo", json!({ "wrong": 1 })).is_ok());
+        // Tweak: installing must not apply anything; apply/revert hooks run only on explicit action.
+        service.install_module("com.example.tweak").unwrap();
+        let tweak_data = paths.module_data_dir_for("com.example.tweak");
+        assert!(paths.module_dir("com.example.tweak").exists());
+        assert!(!tweak_data.join("state.json").exists(), "installing a tweak must not apply it");
+        assert!(!service.config_snapshot().enabled["com.example.tweak"]);
+        let message = service.set_module_enabled("com.example.tweak", true).unwrap();
+        assert!(message.contains("Твик применён"), "{message}");
+        assert!(fs::read_to_string(tweak_data.join("state.json")).unwrap().contains("\"version\":\"1.0.0\""));
+        let state = service.bootstrap().unwrap();
+        assert!(state.modules.iter().find(|m| m.id == "com.example.tweak").unwrap().status == "applied");
+        assert!(service.set_module_enabled("com.example.tweak", true).unwrap().contains("уже применён"));
+        service.set_module_enabled("com.example.tweak", false).unwrap();
+        assert!(fs::read_to_string(tweak_data.join("state.json")).unwrap().contains("revert"));
 
-        // Newer release is discovered; manual update keeps settings and restarts the backend.
-        let package_v2 = remote_module_package("1.1.1");
-        publish_module_release(&server, "example/remote", "1.1.1", &package_v2, false);
+        // Driver: install files -> not registered; explicit enable runs install hook; disable runs uninstall hook.
+        service.install_module("com.example.driver").unwrap();
+        let driver_data = paths.module_data_dir_for("com.example.driver");
+        assert!(!driver_data.join("driver.json").exists());
+        assert!(service.config_snapshot().enabled["com.example.driver"] == false);
+        assert!(service.set_module_enabled("com.example.driver", true).unwrap().contains("Драйвер установлен"));
+        assert!(fs::read_to_string(driver_data.join("driver.json")).unwrap().contains("\"installed\":true"));
+        assert!(service.bootstrap().unwrap().modules.iter().find(|m| m.id == "com.example.driver").unwrap().status == "applied");
+        assert!(service.set_module_enabled("com.example.driver", false).unwrap().contains("Драйвер удалён"));
+        assert!(fs::read_to_string(driver_data.join("driver.json")).unwrap().contains("\"installed\":false"));
+
+        // Applied tweak update: revert old version, replace files, require re-apply.
+        service.set_module_enabled("com.example.tweak", true).unwrap();
+        let tweak_v2 = test_package("com.example.tweak", KIND_TWEAK, "1.1.1");
+        publish_release(&server, "example/tweak", "com.example.tweak", "1.1.1", &tweak_v2, false);
         let summary = service.check_updates(false).unwrap();
-        assert!(summary.contains("Доступно обновлений: 1"), "unexpected summary: {summary}");
-        let state = service.bootstrap().unwrap();
-        let remote = state.modules.iter().find(|m| m.id == "com.example.remote").unwrap();
-        assert!(remote.update_available && remote.latest_version.as_deref() == Some("1.1.1"));
-        let update_message = service.update_module_command("com.example.remote").unwrap();
-        assert!(update_message.contains("1.0.0") && update_message.contains("1.1.1"));
-        let installed = service.installed("com.example.remote").unwrap().unwrap();
-        assert_eq!(installed.manifest.version, "1.1.1");
+        assert!(summary.contains("Доступно обновлений: 1"), "{summary}");
+        let update_message = service.update_module_command("com.example.tweak").unwrap();
+        assert!(update_message.contains("1.0.0") && update_message.contains("1.1.1"), "{update_message}");
+        assert!(fs::read_to_string(tweak_data.join("state.json")).unwrap().contains("revert"), "old tweak must be reverted before update");
         let config = service.config_snapshot();
-        assert_eq!(config.module_settings["com.example.remote"]["greeting"], json!("Привет из теста"));
-        assert!(service.available_updates.lock().get("com.example.remote").is_none());
-        let panel_after_update = service.module_panel("com.example.remote").unwrap().to_string();
-        assert!(panel_after_update.contains("Привет из теста:1.1.1"), "panel after update: {panel_after_update}");
-        let no_update = service.update_module_command("com.example.remote").unwrap();
-        assert!(no_update.contains("последняя версия"), "{no_update}");
-
-        // A release with a bad checksum must be rejected without replacing the installed package.
-        let package_bad = remote_module_package("1.2.0");
-        publish_module_release(&server, "example/remote", "1.2.0", &package_bad, true);
-        let bad_update = service.update_module_command("com.example.remote").unwrap_err().to_string();
-        assert!(bad_update.contains("Контрольная сумма"), "unexpected error: {bad_update}");
-        assert_eq!(service.installed("com.example.remote").unwrap().unwrap().manifest.version, "1.1.1");
-        assert!(service.runtime.info("com.example.remote").process == "running");
-
-        // Installing an existing module from an explicit repo link reuses the override.
-        assert!(service.install_from_repo_command("https://github.com/example/remote.git").is_err(), "bad-checksum latest release should fail");
-
-        // Remove a newer bad release and verify uninstall cleans files, data and persisted config.
-        let good_v3_package = remote_module_package("1.2.0");
-        publish_module_release(&server, "example/remote", "1.2.0", &good_v3_package, false);
-        assert!(service.install_from_repo_command("example/remote").unwrap().contains("1.2.0"));
-        assert!(paths.module_data_dir_for("com.example.remote").is_dir());
-        let uninstall_message = service.uninstall_module("com.example.remote").unwrap();
-        assert!(uninstall_message.contains("удалён"));
-        assert!(!paths.module_dir("com.example.remote").exists());
-        assert!(!paths.module_data_dir_for("com.example.remote").exists());
-        let config = service.config_snapshot();
-        assert!(config.enabled.get("com.example.remote").is_none());
-        assert!(config.module_settings.get("com.example.remote").is_none());
+        assert_eq!(config.enabled["com.example.tweak"], false, "updated tweak must not be re-applied automatically");
         let state = service.bootstrap().unwrap();
-        let remote = state.modules.iter().find(|m| m.id == "com.example.remote").unwrap();
-        assert!(!remote.installed);
-        assert!(service.module_panel("com.example.remote").is_err());
+        let remote = state.modules.iter().find(|m| m.id == "com.example.tweak").unwrap();
+        assert!(remote.installed && remote.installed_version.as_deref() == Some("1.1.1") && remote.status == "installed");
+        assert!(tweak_data.join("history.log").is_file(), "module data must survive an update");
+        service.set_module_enabled("com.example.tweak", true).unwrap();
+        assert!(fs::read_to_string(tweak_data.join("state.json")).unwrap().contains("1.1.1"));
 
-        // Self-update download: latest release must contain DopeHub.exe + SHA256SUMS.txt.
+        // Bad checksum must be rejected before touching the installed program.
+        let program_bad = test_package("com.example.program", KIND_PROGRAM, "1.2.0");
+        publish_release(&server, "example/program", "com.example.program", "1.2.0", &program_bad, true);
+        let error = service.update_module_command("com.example.program").unwrap_err().to_string();
+        assert!(error.contains("Контрольная сумма"), "{error}");
+        assert_eq!(service.installed("com.example.program").unwrap().unwrap().manifest.version, "1.0.0");
+
+        // Enabled tweak is never auto-updated; disabled tweak is updated automatically.
+        let tweak_v3 = test_package("com.example.tweak", KIND_TWEAK, "1.2.0");
+        publish_release(&server, "example/tweak", "com.example.tweak", "1.2.0", &tweak_v3, false);
+        service.save_config(ConfigPatch { auto_update_modules: Some(true), ..ConfigPatch::default() }).unwrap();
+        let summary = service.check_updates(false).unwrap();
+        assert!(summary.contains("Доступно обновлений: 1"), "{summary}");
+        assert_eq!(service.installed("com.example.tweak").unwrap().unwrap().manifest.version, "1.1.1");
+        service.set_module_enabled("com.example.tweak", false).unwrap();
+        let summary = service.check_updates(false).unwrap();
+        assert!(summary.contains("Автоматически обновлено модулей: 1"), "{summary}");
+        assert_eq!(service.installed("com.example.tweak").unwrap().unwrap().manifest.version, "1.2.0");
+        assert_eq!(service.config_snapshot().enabled["com.example.tweak"], false);
+
+        // Applying then uninstalling runs revert first; driver uninstall hook runs on explicit uninstall.
+        service.set_module_enabled("com.example.tweak", true).unwrap();
+        service.uninstall_module("com.example.tweak").unwrap();
+        assert!(!paths.module_dir("com.example.tweak").exists());
+        assert!(!paths.module_data_dir_for("com.example.tweak").exists());
+        assert!(service.installed("com.example.tweak").unwrap().is_none());
+        service.uninstall_module("com.example.program").unwrap();
+        service.uninstall_module("com.example.driver").unwrap();
+        assert!(fs::read_to_string(paths.module_log_file("com.example.driver")).unwrap().contains("uninstall"));
+
+        // Hub self-update download with SHA-256 verification.
         let fake_exe = b"fake-update-binary-for-tests".to_vec();
-        let fake_hash = sha256_hex(&fake_exe);
+        let fake_hash = crate::github::sha256_hex(&fake_exe);
         server.route("/downloads/DopeHub.exe", 200, "application/octet-stream", fake_exe.clone());
-        server.route(
-            "/downloads/hub-SHA256SUMS.txt",
-            200,
-            "text/plain",
-            format!("{fake_hash} *DopeHub.exe\n").into_bytes(),
-        );
+        server.route("/downloads/hub-SHA256SUMS.txt", 200, "text/plain", format!("{fake_hash} *DopeHub.exe\n").into_bytes());
         let hub_release = json!({
-            "tag_name": "v9.9.9",
-            "name": "DopeHub 9.9.9",
-            "body": "Тестовое обновление хаба",
-            "published_at": "2026-12-29T10:00:00Z",
+            "tag_name": "v9.9.9", "name": "DopeHub 9.9.9", "body": "Test hub update", "published_at": "2026-12-29T10:00:00Z",
             "assets": [
                 { "name": "DopeHub.exe", "browser_download_url": server.url("/downloads/DopeHub.exe"), "size": fake_exe.len() },
                 { "name": "SHA256SUMS.txt", "browser_download_url": server.url("/downloads/hub-SHA256SUMS.txt"), "size": 90 }
             ]
         });
         server.route("/repos/example/hub/releases/latest", 200, "application/json", serde_json::to_vec(&hub_release).unwrap());
-        service.save_config(ConfigPatch { hub_repo: Some("example/hub".into()), ..ConfigPatch::default() }).unwrap();
-        let summary = service.check_updates(false).unwrap();
-        assert!(summary.contains("Доступно обновлений: 1"), "{summary}");
-        let state = service.bootstrap().unwrap();
-        assert_eq!(state.hub_update.state, "available");
-        assert_eq!(state.hub_update.latest_version.as_deref(), Some("9.9.9"));
-        let download_message = service.install_hub_update().unwrap();
-        assert!(download_message.contains("9.9.9"));
-        let state = service.bootstrap().unwrap();
-        assert_eq!(state.hub_update.state, "ready");
-        let downloaded = fs::read(paths.updates_dir.join("DopeHub-update.exe")).unwrap();
-        assert_eq!(downloaded, fake_exe);
-        assert!(!service.exit_requested.load(Ordering::SeqCst), "downloading alone must not request exit");
-
-        // Automatic module update: a newly published release is installed during check_updates.
-        let package_v4 = remote_module_package("1.3.0");
-        publish_module_release(&server, "example/remote", "1.3.0", &package_v4, false);
-        service.install_module("com.example.remote").unwrap();
-        assert_eq!(service.installed("com.example.remote").unwrap().unwrap().manifest.version, "1.3.0");
-        let package_v5 = remote_module_package("1.3.1");
-        publish_module_release(&server, "example/remote", "1.3.1", &package_v5, false);
-        service.save_config(ConfigPatch { auto_update_modules: Some(true), ..ConfigPatch::default() }).unwrap();
-        let summary = service.check_updates(false).unwrap();
-        assert!(summary.contains("Автоматически обновлено модулей: 1"), "unexpected auto-update summary: {summary}");
-        assert_eq!(service.installed("com.example.remote").unwrap().unwrap().manifest.version, "1.3.1");
-        let state = service.bootstrap().unwrap();
-        let remote = state.modules.iter().find(|m| m.id == "com.example.remote").unwrap();
-        assert!(remote.installed && !remote.update_available && remote.installed_version.as_deref() == Some("1.3.1"));
-        assert!(service.available_updates.lock().get("com.example.remote").is_none());
+        service.save_config(ConfigPatch { hub_repo: Some("example/hub".into()), auto_update_modules: Some(false), ..ConfigPatch::default() }).unwrap();
+        assert!(service.check_updates(false).unwrap().contains("Доступно обновлений: 1"));
+        assert_eq!(service.bootstrap().unwrap().hub_update.state, "available");
+        assert!(service.install_hub_update().unwrap().contains("9.9.9"));
+        assert_eq!(service.bootstrap().unwrap().hub_update.state, "ready");
+        assert_eq!(fs::read(paths.updates_dir.join("DopeHub-update.exe")).unwrap(), fake_exe);
+        assert!(!service.exit_requested.load(Ordering::SeqCst));
 
         service.shutdown();
         std::env::remove_var("DOPE_HUB_GITHUB_API");
         std::env::remove_var("DOPE_HUB_RAW_BASE");
     }
 
-    /// Optional live check against the real public repositories. It needs
-    /// internet access; set DOPE_HUB_TEST_TOKEN to a GitHub token to avoid the
-    /// unauthenticated API rate limit. Run with:
-    /// `cargo test -p dopehub live_public_github -- --ignored --nocapture`
+    /// Optional live check against the public repositories. Set DOPE_HUB_TEST_TOKEN
+    /// to avoid anonymous GitHub API rate limits. It never applies tweaks or starts
+    /// GUI programs: it only refreshes the catalog, checks updates and reinstalls
+    /// packages from GitHub Releases.
     #[test]
     #[ignore = "live GitHub network test; optionally set DOPE_HUB_TEST_TOKEN"]
-    fn live_public_github_catalog_and_demo_modules_flow() {
+    fn live_public_github_external_modules_flow() {
         std::env::remove_var("DOPE_HUB_GITHUB_API");
         std::env::remove_var("DOPE_HUB_RAW_BASE");
         let sandbox = TempDir::new().unwrap();
         let paths = Arc::new(AppPaths::from_root(sandbox.path().join("hub-data")));
         let service = HubService::new(paths.clone(), EventSink::new(|_| {}), Instant::now()).unwrap();
-        let config = service.config_snapshot();
-        assert_eq!(config.hub_repo, "zomb1ch/dopehub");
-        assert_eq!(config.catalog_repo, "zomb1ch/dopehub-catalog");
+        assert_eq!(service.config_snapshot().hub_repo, "zomb1ch/dopehub");
+        assert_eq!(service.config_snapshot().catalog_repo, "zomb1ch/dopehub-catalog");
         if let Ok(token) = std::env::var("DOPE_HUB_TEST_TOKEN") {
             if !token.trim().is_empty() {
                 service.save_config(ConfigPatch { github_token: Some(token), ..ConfigPatch::default() }).unwrap();
             }
         }
-
         let catalog_message = service.refresh_catalog().expect("public catalog should load from GitHub");
         assert!(catalog_message.contains("2"), "unexpected catalog message: {catalog_message}");
         let state = service.bootstrap().unwrap();
         assert_eq!(state.catalog.source, "github");
-        for id in ["com.dopehub.notes", "com.dopehub.pulse"] {
-            let module = state.modules.iter().find(|m| m.id == id).expect("demo module in public catalog");
-            assert!(module.repo == format!("zomb1ch/dopehub-{}", id.rsplit('.').next().unwrap()));
-        }
+        let clock = state.modules.iter().find(|m| m.id == "com.dopehub.clock").expect("clock in catalog");
+        assert!(clock.kind == "program" && clock.repo == "zomb1ch/dopehub-clock");
+        let tweak = state.modules.iter().find(|m| m.id == "com.dopehub.file-extensions").expect("tweak in catalog");
+        assert!(tweak.kind == "tweak" && tweak.repo == "zomb1ch/dopehub-file-extensions");
 
         let summary = service.check_updates(false).expect("public update check should succeed");
         assert!(summary.contains("Доступно обновлений: 0"), "unexpected update summary: {summary}");
@@ -1992,25 +1846,20 @@ rl.on('line', (line) => {{
         assert_eq!(state.hub_update.latest_version.as_deref(), Some(HUB_VERSION));
         assert!(state.modules.iter().all(|m| !m.update_available && m.compatible));
 
-        // Replace the bundled copies with packages installed from the real
-        // GitHub Releases, then exercise their backends.
-        for id in ["com.dopehub.notes", "com.dopehub.pulse"] {
+        for id in ["com.dopehub.clock", "com.dopehub.file-extensions"] {
             service.uninstall_module(id).unwrap();
         }
-        for id in ["com.dopehub.notes", "com.dopehub.pulse"] {
+        for id in ["com.dopehub.clock", "com.dopehub.file-extensions"] {
             let message = service.install_module(id).expect("install from public GitHub Release");
             assert!(message.contains("установлен"), "{message}");
             let installed = service.installed(id).unwrap().expect("installed after download");
             assert_eq!(installed.manifest.version, "1.0.0");
-            assert!(service.module_panel(id).is_ok(), "panel should load for {id}");
         }
-        let action = service
-            .run_module_action("com.dopehub.notes", "add_note", json!({ "text": "Живой тест GitHub" }))
-            .expect("add_note on installed module");
-        let panel = action.panel.expect("panel refreshed after action");
-        assert!(panel.to_string().contains("Живой тест GitHub"));
-        let pulse_panel = service.module_panel("com.dopehub.pulse").unwrap().to_string();
-        assert!(pulse_panel.contains("Загрузка CPU") && pulse_panel.contains("Занято памяти"));
+        let state = service.bootstrap().unwrap();
+        let clock = state.modules.iter().find(|m| m.id == "com.dopehub.clock").unwrap();
+        let tweak = state.modules.iter().find(|m| m.id == "com.dopehub.file-extensions").unwrap();
+        assert!(clock.installed && clock.enabled && clock.status == "installed");
+        assert!(tweak.installed && !tweak.enabled && tweak.status == "installed", "tweak must stay unapplied after install");
         service.shutdown();
     }
 }
