@@ -1,5 +1,6 @@
 param(
     [switch]$SkipUi,
+    [switch]$SkipInstaller,
     [switch]$DebugBuild
 )
 
@@ -58,6 +59,8 @@ Copy-Item $exe (Join-Path $root "dist\DopeHub.exe") -Force
 if ($loader) { Copy-Item $loader.FullName (Join-Path $root "dist\WebView2Loader.dll") -Force }
 node scripts/package-modules.mjs
 if ($LASTEXITCODE -ne 0) { throw "Module release packaging failed" }
-node scripts/package-release.mjs
+$packaging = @("scripts/package-release.mjs")
+if (-not $SkipInstaller) { $packaging += "--require-installer" }
+node @packaging
 if ($LASTEXITCODE -ne 0) { throw "Release packaging failed" }
 Write-Host "[build] Release artifacts are in dist\"

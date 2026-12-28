@@ -51,3 +51,23 @@ jobs:
           npm install --no-audit --no-fund
           npm run pack
           node -e "const fs=require('fs'); const f=fs.readdirSync('dist'); if(!f.some(x=>x.endsWith('.dhmod'))||!f.includes('SHA256SUMS.txt')) process.exit(1)"
+
+      - name: Install Inno Setup (portable)
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "innosetup"
+          & "$PWD\scripts\install-inno.ps1" -Dir $dir
+          "INNO_SETUP_ISCC=$dir\ISCC.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Release packaging smoke test
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          [System.IO.File]::WriteAllText((Join-Path $PWD "dist\DopeHub.exe"), "packaging-smoke-test")
+          node scripts/package-release.mjs --require-installer
+          if ($LASTEXITCODE -ne 0) { throw "Release packaging failed" }
+          $setup = Get-ChildItem dist -Filter "DopeHub-*-setup.exe"
+          $portable = Get-ChildItem dist -Filter "DopeHub-*-portable.zip"
+          if (-not $setup) { throw "Installer was not produced" }
+          if (-not $portable) { throw "Portable archive was not produced" }
+          Write-Host "Produced: $($setup.Name), $($portable.Name)"

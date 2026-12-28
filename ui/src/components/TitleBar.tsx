@@ -22,13 +22,19 @@ export function TitleBar({ section }: { section: string }) {
       </div>
       <div className="titlebar-section">{section}</div>
       <div className="titlebar-controls">
-        <button type="button" className="titlebar-button" aria-label="Свернуть окно" onClick={() => windowAction("minimize")}>
+        <button type="button" className="titlebar-button" aria-label="Свернуть окно" title="Свернуть окно" onClick={() => windowAction("minimize")}>
           <Minus size={15} />
         </button>
-        <button type="button" className="titlebar-button" aria-label="Развернуть окно" onClick={() => windowAction("maximize")}>
+        <button type="button" className="titlebar-button" aria-label="Развернуть окно" title="Развернуть окно" onClick={() => windowAction("maximize")}>
           <Square size={12} />
         </button>
-        <button type="button" className="titlebar-button titlebar-close" aria-label="Закрыть окно" onClick={() => windowAction("close")}>
+        <button
+          type="button"
+          className="titlebar-button titlebar-close"
+          aria-label="Закрыть окно в трей"
+          title="Закрыть окно — DopeHub останется в трее"
+          onClick={() => windowAction("close")}
+        >
           <X size={16} />
         </button>
       </div>

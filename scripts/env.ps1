@@ -91,4 +91,19 @@ function Initialize-DopeHubBuildEnvironment {
         $env:CARGO_TARGET_DIR = $targetDir
         Write-Host "[env] Using system Rust toolchain and target $targetDir"
     }
+
+    # Inno Setup compiler for the EXE installer. A portable copy can live in the
+    # ignored dev cache; CI installs its own and points INNO_SETUP_ISCC at it.
+    if (-not $env:INNO_SETUP_ISCC) {
+        foreach ($candidate in @(
+            (Join-Path $cache "tools\innosetup-portable\ISCC.exe"),
+            (Join-Path $cache "tools\innosetup6\ISCC.exe")
+        )) {
+            if (Test-Path $candidate) {
+                $env:INNO_SETUP_ISCC = $candidate
+                Write-Host "[env] Inno Setup compiler: $candidate"
+                break
+            }
+        }
+    }
 }

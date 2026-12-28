@@ -52,13 +52,20 @@ jobs:
           if ($version -ne $tag) { Write-Error "Tag $tag does not match hub/Cargo.toml version $version"; exit 1 }
           Write-Host "Version: $version"
 
+      - name: Install Inno Setup (portable)
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "innosetup"
+          & "$PWD\scripts\install-inno.ps1" -Dir $dir
+          "INNO_SETUP_ISCC=$dir\ISCC.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: Assemble release artifacts
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/DopeHub.exe dist/DopeHub.exe -Force
           node scripts/package-modules.mjs
-          node scripts/package-release.mjs
+          node scripts/package-release.mjs --require-installer
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -66,7 +73,7 @@ jobs:
           files: |
             dist/DopeHub.exe
             dist/DopeHub-*-portable.zip
-            dist/DopeHub-*-setup.zip
+            dist/DopeHub-*-setup.exe
             dist/SHA256SUMS.txt
           generate_release_notes: true
           fail_on_unmatched_files: true

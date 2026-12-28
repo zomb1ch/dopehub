@@ -1318,6 +1318,24 @@ impl HubService {
     pub fn shutdown(&self) {
         self.runner.shutdown();
     }
+
+    pub fn notify(&self, level: &str, title: impl Into<String>, body: impl Into<String>) {
+        self.events.toast(level, title, body);
+    }
+
+    /// Checks for hub and module updates from the tray menu without blocking
+    /// the window event loop.
+    pub fn check_updates_from_tray(self: &Arc<Self>) {
+        let service = self.clone();
+        let _ = thread::Builder::new().name("dopehub-tray-check".into()).spawn(move || {
+            match service.check_updates(false) {
+                Ok(message) => service.events.toast("info", "Проверка обновлений", message),
+                Err(error) => service
+                    .events
+                    .toast("warning", "Не удалось проверить обновления", format!("{error:#}")),
+            }
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------
