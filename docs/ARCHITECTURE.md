@@ -85,7 +85,7 @@ DopeHub — лёгкий менеджер **внешних модулей** дл
 |---|---|
 | Главный (tao) | Окно, WebView2, `evaluate_script`, оконные события. |
 | `dopehub-ipc-*` | Поток на активный запрос: разбор JSON, `HubService::dispatch`, отправка ответа. |
-| `dopehub-maintenance` | Первичная/периодическая проверка обновлений, автоустановка, очистка завершившихся процессов. |
+| `dopehub-maintenance` | Первичная/периодическая загрузка каталога, проверка обновлений, автоустановка, очистка завершившихся процессов. |
 | `dopehub-show` | Ждёт именованное событие повторного запуска и просит главный поток показать скрытое окно. |
 | `dopehub-tray-check` | Проверка обновлений из меню трея, чтобы не блокировать event loop. |
 | Elevated-помощник | Отдельный процесс `DopeHub.exe --run-elevated <request.json>`, запущенный через UAC. |
@@ -202,8 +202,21 @@ tweak/driver выставляет `false`.
 - Каталог: `https://raw.githubusercontent.com/<catalogRepo>/<catalogBranch>/catalog.json`.
   Встроенные демо-модули (`clock`, `file-extensions`) подмешиваются всегда, удалённые записи
   перекрывают их по `id`. Записи содержат `kind` и `elevated` для отображения до установки.
+- Каталог обновляется автоматически в фоновом потоке `dopehub-maintenance`: через 3,2 с после
+  старта и далее раз в `checkIntervalHours` (1–168 ч), если включён `autoCheckUpdates` и задан
+  `catalogRepo`. Успешная загрузка атомарно заменяет `catalog-cache.json`; при ошибке прежний
+  кэш сохраняется, а текст ошибки попадает в `catalog.status.error` и показывается на странице
+  «Модули». Кнопка «Обновить каталог» и сохранение настроек GitHub вызывают ту же загрузку вручную.
 - Модуль: `releases/latest` репозитория; тег `vX.Y.Z`; файл `.dhmod` + обязательный
   `SHA256SUMS.txt`. Версия внутри `module.json` должна совпасть с тегом.
+- Анонимный REST API GitHub ограничен 60 запросами в час на IP. Если `latest_release` получает
+  от API 403/429 с признаком лимита, метаданные релиза читаются без API: тег — из редиректа
+  `https://github.com/<repo>/releases/latest`, имена вложений — из HTML-фрагмента
+  `https://github.com/<repo>/releases/expanded_assets/<tag>`, ссылки на скачивание строятся как
+  `https://github.com/<repo>/releases/download/<tag>/<name>`. Это работает для публичных
+  репозиториев и не расходует API-квоту; `size` у таких вложений неизвестен (0), остальные поля
+  (`tag_name`, `html_url`, `assets`) заполнены. Скачивание и обязательная проверка SHA-256 по
+  `SHA256SUMS.txt` из того же релиза не меняются. Для приватных репозиториев нужен GitHub token.
 - Автопроверка (по умолчанию включена, интервал 6 ч): программы и неактивные твики/драйверы
   обновляются автоматически (если `autoUpdateModules`), применённые твики и установленные
   драйверы получают только пометку «Есть обновление».
@@ -227,7 +240,8 @@ tweak/driver выставляет `false`.
 
 ## 8. Тестирование
 
-- `cargo test -p dopehub`: модели/валидация, упаковка, GitHub-парсинг, elevated-помощник
+- `cargo test -p dopehub` (21 тест, плюс 4 сетевых `ignored`): модели/валидация, упаковка,
+  GitHub-парсинг (включая разбор вложений из HTML и распознавание лимита API), elevated-помощник
   (без UAC), сквозной сценарий `HubService` с mock GitHub API: program (запуск/остановка),
   tweak (apply/revert, отмена перед обновлением, ручное и автоматическое обновление),
   driver (install/uninstall hooks), отказ при неверной SHA-256, удаление, загрузка обновления
@@ -237,8 +251,12 @@ tweak/driver выставляет `false`.
   установки, карточка программы и твика, запуск/остановка, применение/отмена, обновления, настройки).
 - `node scripts/smoke-modules.mjs`: статическая проверка манифестов и наличия файлов команд
   демо-модулей (без запуска твиков/драйверов).
-- Живой тест `live_public_github_external_modules_flow` (вручную, с токеном): загрузка каталога,
-  проверка обновлений, переустановка демо-модулей из GitHub Releases.
+- Живые тесты (вручную, `--ignored`):
+  `live_public_github_external_modules_flow` — загрузка каталога, проверка обновлений,
+  переустановка всех модулей каталога (включая EarTrumpet+) из GitHub Releases;
+  `live_install_from_repo_when_github_api_is_rate_limited` — установка EarTrumpet+ при
+  принудительном ответе REST API 403 «rate limit» через запасной HTML-путь;
+  `live_release_lookup_works_without_github_api` — чтение тега и вложений без API.
 - `scripts/package-release.mjs` в CI: компиляция `DopeHub.iss` с заглушкой вместо exe и проверка
   наличия `DopeHub-<version>-setup.exe` и `DopeHub-<version>-portable.zip` на каждом push/PR
   (GitHub Actions, Windows-раннер с Inno Setup).

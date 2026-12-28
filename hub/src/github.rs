@@ -106,12 +106,87 @@ impl GitHub {
     pub fn latest_release(&self, repo: &str) -> Result<ReleaseInfo> {
         let repo = normalize_repo(repo)?;
         let url = format!("{}/repos/{repo}/releases/latest", self.api_base);
-        let value = self.get_api_json(&url)?;
-        let release: ReleaseInfo = serde_json::from_value(value).context("Некорректный ответ GitHub о релизе")?;
-        if release.tag_name.trim().is_empty() {
-            bail!("В последнем релизе {repo} не указан тег версии");
+        let api_result = (|| -> Result<ReleaseInfo> {
+            let value = self.get_api_json(&url)?;
+            let release: ReleaseInfo = serde_json::from_value(value).context("Некорректный ответ GitHub о релизе")?;
+            if release.tag_name.trim().is_empty() {
+                bail!("В последнем релизе {repo} не указан тег версии");
+            }
+            Ok(release)
+        })();
+        match api_result {
+            Ok(release) => Ok(release),
+            // Anonymous GitHub API quota is small and shared per IP. Public
+            // release metadata is also available from github.com HTML without
+            // using the API, so fall back to it when the API says "rate limit".
+            Err(error) if is_rate_limit_message(&format!("{error:#}")) => {
+                self.latest_release_without_api(&repo).map_err(|fallback| {
+                    anyhow!(
+                        "{error:#} Не удалось получить сведения о релизе {repo} без GitHub API: {fallback:#}. Укажите GitHub token в настройках или повторите позже."
+                    )
+                })
+            }
+            Err(error) => Err(error),
         }
-        Ok(release)
+    }
+
+    /// Reads the latest release tag and asset links from github.com HTML pages.
+    /// Used only when the REST API is rate limited; it works for public repos
+    /// and does not consume API quota.
+    fn latest_release_without_api(&self, repo: &str) -> Result<ReleaseInfo> {
+        let latest_url = format!("https://github.com/{repo}/releases/latest");
+        let (final_url, _) = self.get_text_with_final_url(&latest_url, MAX_CATALOG_BYTES, "text/html")?;
+        let tag = final_url
+            .split("/releases/tag/")
+            .nth(1)
+            .and_then(|part| part.split(['?', '#']).next())
+            .map(percent_decode)
+            .filter(|tag| !tag.trim().is_empty())
+            .ok_or_else(|| anyhow!("GitHub не перенаправил на страницу последнего релиза {repo}"))?;
+        let assets_url = format!(
+            "https://github.com/{repo}/releases/expanded_assets/{}",
+            encode_path_segment(&tag)
+        );
+        let (_, html) = self.get_text_with_final_url(&assets_url, MAX_CATALOG_BYTES, "text/html")?;
+        let assets = parse_release_assets_from_html(repo, &tag, &html);
+        if assets.is_empty() {
+            bail!("в релизе {repo} {tag} не найдено вложений");
+        }
+        Ok(ReleaseInfo {
+            tag_name: tag.clone(),
+            name: None,
+            body: None,
+            published_at: None,
+            html_url: Some(format!("https://github.com/{repo}/releases/tag/{tag}")),
+            assets,
+        })
+    }
+
+    fn get_text_with_final_url(&self, url: &str, max_bytes: u64, accept: &str) -> Result<(String, String)> {
+        ensure_allowed_download_url(url)?;
+        let response = self
+            .agent
+            .get(url)
+            .set("User-Agent", USER_AGENT)
+            .set("Accept", accept)
+            .call()
+            .map_err(|error| self.map_transport_error(error, url))?;
+        let final_url = response.get_url().to_string();
+        if let Some(length) = response.header("Content-Length").and_then(|value| value.parse::<u64>().ok()) {
+            if length > max_bytes {
+                bail!("Страница релиза слишком большая ({} МБ, лимит {} МБ)", length / 1_048_576, max_bytes / 1_048_576);
+            }
+        }
+        let mut bytes = Vec::new();
+        response
+            .into_reader()
+            .take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .context("Не удалось прочитать ответ сервера")?;
+        if bytes.len() as u64 > max_bytes {
+            bail!("Страница релиза превышает допустимый размер ({} МБ)", max_bytes / 1_048_576);
+        }
+        Ok((final_url, String::from_utf8_lossy(&bytes).into_owned()))
     }
 
     pub fn fetch_catalog(&self, repo: &str, branch: &str) -> Result<CatalogFile> {
@@ -136,6 +211,84 @@ impl GitHub {
 fn allowed_base_url(value: &str) -> bool {
     let value = value.trim();
     value.starts_with("https://") || value.starts_with("http://127.0.0.1") || value.starts_with("http://localhost")
+}
+
+fn is_rate_limit_message(message: &str) -> bool {
+    message.contains("Лимит запросов GitHub исчерпан") || message.contains("(HTTP 403)") || message.contains("(HTTP 429)")
+}
+
+/// Extracts release asset links from GitHub's `expanded_assets` HTML fragment.
+fn parse_release_assets_from_html(repo: &str, tag: &str, html: &str) -> Vec<ReleaseAsset> {
+    let mut assets: Vec<ReleaseAsset> = Vec::new();
+    let marker = format!("/{repo}/releases/download/");
+    for segment in html.split("href=\"").skip(1) {
+        let Some(end) = segment.find('"') else { continue };
+        let href = &segment[..end];
+        let path = href.split(['?', '#']).next().unwrap_or(href);
+        let Some((_, rest)) = path.split_once(&marker) else { continue };
+        let Some((href_tag, href_name)) = rest.split_once('/') else { continue };
+        if percent_decode(href_tag) != tag {
+            continue;
+        }
+        let href_name = href_name.trim_end_matches('/');
+        if href_name.is_empty() {
+            continue;
+        }
+        let name = percent_decode(href_name);
+        if name.contains('/') || assets.iter().any(|asset| asset.name == name) {
+            continue;
+        }
+        assets.push(ReleaseAsset {
+            name,
+            browser_download_url: format!(
+                "https://github.com/{repo}/releases/download/{}/{}",
+                encode_path_segment(tag),
+                href_name
+            ),
+            size: 0,
+        });
+    }
+    assets.sort_by(|a, b| a.name.cmp(&b.name));
+    assets
+}
+
+fn encode_path_segment(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(*byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex_digit(bytes[index + 1]), hex_digit(bytes[index + 2])) {
+                decoded.push(high * 16 + low);
+                index += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 pub fn ensure_allowed_download_url(url: &str) -> Result<()> {
@@ -401,6 +554,49 @@ mod tests {
         assert!(ensure_allowed_download_url("file:///etc/passwd").is_err());
         assert!(ensure_allowed_download_url("https://github.com/file").is_ok());
         assert!(ensure_allowed_download_url("http://127.0.0.1:9000/file").is_ok());
+    }
+
+    #[test]
+    fn parses_release_assets_from_expanded_assets_html() {
+        let html = r#"
+            <a href="/zomb1ch/dopehub/releases/download/v0.2.1/DopeHub.exe">DopeHub.exe</a>
+            <a href="/zomb1ch/dopehub/releases/download/v0.2.1/SHA256SUMS.txt">SHA256SUMS.txt</a>
+            <a href="/zomb1ch/dopehub/releases/download/v0.2.1/My%20Tool.exe">My Tool.exe</a>
+            <a href="/other/repo/releases/download/v0.2.1/Other.exe">Other.exe</a>
+            <a href="/zomb1ch/dopehub/releases/download/v0.2.0/Old.exe">Old.exe</a>
+        "#;
+        let assets = parse_release_assets_from_html("zomb1ch/dopehub", "v0.2.1", html);
+        let names: Vec<&str> = assets.iter().map(|asset| asset.name.as_str()).collect();
+        assert_eq!(names, vec!["DopeHub.exe", "My Tool.exe", "SHA256SUMS.txt"]);
+        assert!(assets
+            .iter()
+            .all(|asset| asset.browser_download_url.starts_with("https://github.com/zomb1ch/dopehub/releases/download/v0.2.1/")));
+        assert!(assets
+            .iter()
+            .any(|asset| asset.browser_download_url.ends_with("/My%20Tool.exe")));
+    }
+
+    #[test]
+    fn recognizes_rate_limit_errors_only() {
+        assert!(is_rate_limit_message(
+            "Лимит запросов GitHub исчерпан. Укажите GitHub token в настройках или повторите позже (HTTP 403)."
+        ));
+        assert!(is_rate_limit_message("Слишком много запросов к GitHub (HTTP 429)."));
+        assert!(!is_rate_limit_message("Репозиторий или релиз не найден (404)."));
+        assert!(!is_rate_limit_message("Доступ запрещён (403). Для приватных репозиториев нужен token."));
+    }
+
+    #[test]
+    #[ignore = "requires internet access to github.com"]
+    fn live_release_lookup_works_without_github_api() {
+        let github = GitHub::new(None);
+        let release = github
+            .latest_release_without_api("zomb1ch/dopehub-eartrumpet")
+            .expect("HTML release lookup should work");
+        assert!(release.tag_name.starts_with('v'));
+        assert!(release.assets.iter().any(|asset| asset.name.ends_with(".dhmod")));
+        assert!(release.assets.iter().any(|asset| asset.name == "SHA256SUMS.txt"));
+        assert!(pick_module_asset(&release, "com.dopehub.eartrumpet").is_ok());
     }
 
     /// Manual/network check: validates TLS, GitHub API JSON shape and asset

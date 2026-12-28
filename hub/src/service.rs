@@ -176,10 +176,27 @@ impl HubService {
         let _ = thread::Builder::new().name("dopehub-maintenance".into()).spawn(move || {
             thread::sleep(Duration::from_millis(3200));
             let mut last_attempt: Option<Instant> = None;
+            let mut last_catalog_attempt: Option<Instant> = None;
             loop {
                 let Some(service) = weak.upgrade() else { break };
                 let config = service.config_snapshot();
                 let interval = Duration::from_secs(config.check_interval_hours.clamp(1, 168) * 3600);
+                // The remote catalog lives in raw.githubusercontent.com and is not
+                // subject to the REST API rate limit. Fetch it before the update
+                // check so brand-new catalog entries show up on their own.
+                if config.auto_check_updates && !config.catalog_repo.trim().is_empty() {
+                    let catalog_due = last_catalog_attempt.map(|at| at.elapsed() >= interval).unwrap_or(true);
+                    if catalog_due {
+                        last_catalog_attempt = Some(Instant::now());
+                        match service.refresh_catalog() {
+                            Ok(message) => append_hub_log(&service.paths, &format!("Автообновление каталога: {message}")),
+                            Err(error) => append_hub_log(
+                                &service.paths,
+                                &format!("Автообновление каталога не удалось: {error:#}"),
+                            ),
+                        }
+                    }
+                }
                 let due = config.auto_check_updates && last_attempt.map(|at| at.elapsed() >= interval).unwrap_or(true);
                 if due {
                     last_attempt = Some(Instant::now());
@@ -1849,13 +1866,22 @@ console.log('driver {version} ' + action + ' done');
             }
         }
         let catalog_message = service.refresh_catalog().expect("public catalog should load from GitHub");
-        assert!(catalog_message.contains("2"), "unexpected catalog message: {catalog_message}");
+        assert!(
+            catalog_message.contains("модулей в удалённом каталоге —"),
+            "unexpected catalog message: {catalog_message}"
+        );
         let state = service.bootstrap().unwrap();
         assert_eq!(state.catalog.source, "github");
         let clock = state.modules.iter().find(|m| m.id == "com.dopehub.clock").expect("clock in catalog");
         assert!(clock.kind == "program" && clock.repo == "zomb1ch/dopehub-clock");
         let tweak = state.modules.iter().find(|m| m.id == "com.dopehub.file-extensions").expect("tweak in catalog");
         assert!(tweak.kind == "tweak" && tweak.repo == "zomb1ch/dopehub-file-extensions");
+        let mixer = state
+            .modules
+            .iter()
+            .find(|m| m.id == "com.dopehub.eartrumpet")
+            .expect("EarTrumpet+ in catalog");
+        assert!(mixer.kind == "program" && mixer.repo == "zomb1ch/dopehub-eartrumpet" && !mixer.installed);
 
         let summary = service.check_updates(false).expect("public update check should succeed");
         assert!(summary.contains("Доступно обновлений: 0"), "unexpected update summary: {summary}");
@@ -1864,10 +1890,12 @@ console.log('driver {version} ' + action + ' done');
         assert_eq!(state.hub_update.latest_version.as_deref(), Some(HUB_VERSION));
         assert!(state.modules.iter().all(|m| !m.update_available && m.compatible));
 
-        for id in ["com.dopehub.clock", "com.dopehub.file-extensions"] {
-            service.uninstall_module(id).unwrap();
+        for id in ["com.dopehub.clock", "com.dopehub.file-extensions", "com.dopehub.eartrumpet"] {
+            if service.installed(id).unwrap().is_some() {
+                service.uninstall_module(id).unwrap();
+            }
         }
-        for id in ["com.dopehub.clock", "com.dopehub.file-extensions"] {
+        for id in ["com.dopehub.clock", "com.dopehub.file-extensions", "com.dopehub.eartrumpet"] {
             let message = service.install_module(id).expect("install from public GitHub Release");
             assert!(message.contains("установлен"), "{message}");
             let installed = service.installed(id).unwrap().expect("installed after download");
@@ -1876,8 +1904,60 @@ console.log('driver {version} ' + action + ' done');
         let state = service.bootstrap().unwrap();
         let clock = state.modules.iter().find(|m| m.id == "com.dopehub.clock").unwrap();
         let tweak = state.modules.iter().find(|m| m.id == "com.dopehub.file-extensions").unwrap();
+        let mixer = state.modules.iter().find(|m| m.id == "com.dopehub.eartrumpet").unwrap();
         assert!(clock.installed && clock.enabled && clock.status == "installed");
         assert!(tweak.installed && !tweak.enabled && tweak.status == "installed", "tweak must stay unapplied after install");
+        assert!(mixer.installed && mixer.enabled && mixer.status == "installed");
         service.shutdown();
+    }
+
+    /// Manual/network check: makes the REST API answer with a rate-limit 403,
+    /// then installs a real public module through the github.com HTML fallback.
+    /// It never launches the module's program.
+    #[test]
+    #[ignore = "live GitHub network test; exercises the non-API release fallback"]
+    fn live_install_from_repo_when_github_api_is_rate_limited() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind rate-limit stub");
+        listener.set_nonblocking(true).expect("nonblocking listener");
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let stub = thread::spawn(move || {
+            while !stop_thread.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buffer = [0u8; 2048];
+                        let _ = stream.read(&mut buffer);
+                        let body = r#"{"message":"API rate limit exceeded for 127.0.0.1","documentation_url":"https://docs.github.com/rest/overview/resources-in-the-rest-api#rate-limiting"}"#;
+                        let response = format!(
+                            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        std::env::set_var("DOPE_HUB_GITHUB_API", format!("http://127.0.0.1:{}", addr.port()));
+        std::env::remove_var("DOPE_HUB_RAW_BASE");
+        let sandbox = TempDir::new().unwrap();
+        let paths = Arc::new(AppPaths::from_root(sandbox.path().join("hub-data")));
+        let service = HubService::new(paths.clone(), EventSink::new(|_| {}), Instant::now()).unwrap();
+        let message = service
+            .install_from_repo_command("zomb1ch/dopehub-eartrumpet")
+            .expect("install should fall back to HTML release metadata when the API is rate limited");
+        assert!(message.contains("установлен"), "{message}");
+        let installed = service.installed("com.dopehub.eartrumpet").unwrap().expect("installed from fallback");
+        assert_eq!(installed.manifest.kind, "program");
+        assert_eq!(installed.manifest.version, "1.0.0");
+        service.shutdown();
+        stop.store(true, Ordering::SeqCst);
+        let _ = stub.join();
+        std::env::remove_var("DOPE_HUB_GITHUB_API");
     }
 }
