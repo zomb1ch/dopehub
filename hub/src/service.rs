@@ -1954,4 +1954,63 @@ rl.on('line', (line) => {{
         std::env::remove_var("DOPE_HUB_GITHUB_API");
         std::env::remove_var("DOPE_HUB_RAW_BASE");
     }
+
+    /// Optional live check against the real public repositories. It needs
+    /// internet access; set DOPE_HUB_TEST_TOKEN to a GitHub token to avoid the
+    /// unauthenticated API rate limit. Run with:
+    /// `cargo test -p dopehub live_public_github -- --ignored --nocapture`
+    #[test]
+    #[ignore = "live GitHub network test; optionally set DOPE_HUB_TEST_TOKEN"]
+    fn live_public_github_catalog_and_demo_modules_flow() {
+        std::env::remove_var("DOPE_HUB_GITHUB_API");
+        std::env::remove_var("DOPE_HUB_RAW_BASE");
+        let sandbox = TempDir::new().unwrap();
+        let paths = Arc::new(AppPaths::from_root(sandbox.path().join("hub-data")));
+        let service = HubService::new(paths.clone(), EventSink::new(|_| {}), Instant::now()).unwrap();
+        let config = service.config_snapshot();
+        assert_eq!(config.hub_repo, "zomb1ch/dopehub");
+        assert_eq!(config.catalog_repo, "zomb1ch/dopehub-catalog");
+        if let Ok(token) = std::env::var("DOPE_HUB_TEST_TOKEN") {
+            if !token.trim().is_empty() {
+                service.save_config(ConfigPatch { github_token: Some(token), ..ConfigPatch::default() }).unwrap();
+            }
+        }
+
+        let catalog_message = service.refresh_catalog().expect("public catalog should load from GitHub");
+        assert!(catalog_message.contains("2"), "unexpected catalog message: {catalog_message}");
+        let state = service.bootstrap().unwrap();
+        assert_eq!(state.catalog.source, "github");
+        for id in ["com.dopehub.notes", "com.dopehub.pulse"] {
+            let module = state.modules.iter().find(|m| m.id == id).expect("demo module in public catalog");
+            assert!(module.repo == format!("zomb1ch/dopehub-{}", id.rsplit('.').next().unwrap()));
+        }
+
+        let summary = service.check_updates(false).expect("public update check should succeed");
+        assert!(summary.contains("Доступно обновлений: 0"), "unexpected update summary: {summary}");
+        let state = service.bootstrap().unwrap();
+        assert_eq!(state.hub_update.state, "up_to_date");
+        assert_eq!(state.hub_update.latest_version.as_deref(), Some(HUB_VERSION));
+        assert!(state.modules.iter().all(|m| !m.update_available && m.compatible));
+
+        // Replace the bundled copies with packages installed from the real
+        // GitHub Releases, then exercise their backends.
+        for id in ["com.dopehub.notes", "com.dopehub.pulse"] {
+            service.uninstall_module(id).unwrap();
+        }
+        for id in ["com.dopehub.notes", "com.dopehub.pulse"] {
+            let message = service.install_module(id).expect("install from public GitHub Release");
+            assert!(message.contains("установлен"), "{message}");
+            let installed = service.installed(id).unwrap().expect("installed after download");
+            assert_eq!(installed.manifest.version, "1.0.0");
+            assert!(service.module_panel(id).is_ok(), "panel should load for {id}");
+        }
+        let action = service
+            .run_module_action("com.dopehub.notes", "add_note", json!({ "text": "Живой тест GitHub" }))
+            .expect("add_note on installed module");
+        let panel = action.panel.expect("panel refreshed after action");
+        assert!(panel.to_string().contains("Живой тест GitHub"));
+        let pulse_panel = service.module_panel("com.dopehub.pulse").unwrap().to_string();
+        assert!(pulse_panel.contains("Загрузка CPU") && pulse_panel.contains("Занято памяти"));
+        service.shutdown();
+    }
 }
