@@ -1,0 +1,13 @@
+{
+  "name": "dopehub-module-template",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Шаблон модуля для DopeHub",
+  "scripts": {
+    "pack": "node scripts/pack.mjs"
+  },
+  "devDependencies": {
+    "fflate": "0.8.2"
+  }
+}

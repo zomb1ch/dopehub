@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            ui/package-lock.json
+
+      - name: Install root packaging dependency
+        run: npm ci --no-audit --no-fund
+
+      - name: Install UI dependencies
+        run: npm ci --prefix ui --no-audit --no-fund
+
+      - name: Build single-file UI and bundled modules
+        run: |
+          npm --prefix ui run build
+          node scripts/package-modules.mjs --bundled
+
+      - name: UI DOM smoke tests
+        run: npm run test:ui
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust tests
+        run: cargo test -p dopehub
+
+      - name: Module protocol smoke tests
+        run: node scripts/smoke-modules.mjs
+
+      - name: Template pack test
+        working-directory: templates/module-template
+        run: |
+          npm install --no-audit --no-fund
+          npm run pack
+          node -e "const fs=require('fs'); const f=fs.readdirSync('dist'); if(!f.some(x=>x.endsWith('.dhmod'))||!f.includes('SHA256SUMS.txt')) process.exit(1)"

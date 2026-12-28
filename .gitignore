@@ -1,0 +1,23 @@
+# dependencies
+node_modules/
+ui/node_modules/
+
+# build outputs
+target/
+dist/
+ui/dist/
+hub/bundled/*.dhmod
+hub/resources/index.html
+
+# local dev cache (toolchains, mirrors, staging)
+.cache/
+.dev-data/
+*.log
+*.tmp
+*.part-*
+
+# editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

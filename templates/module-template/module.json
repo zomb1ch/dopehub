@@ -1,0 +1,91 @@
+{
+  "schemaVersion": 1,
+  "id": "com.example.myproject",
+  "name": "Мой проект",
+  "version": "1.0.0",
+  "summary": "Шаблон модуля DopeHub: настройки, действия, панель и локальное хранение.",
+  "description": "Замените этот текст описанием вашего проекта. Шаблон уже умеет читать настройки, сохранять данные в папке модуля, отдавать панель из стандартных блоков и выполнять быстрые действия.",
+  "author": "Ваше имя",
+  "category": "Утилиты",
+  "icon": "sparkles",
+  "accent": "#A78BFA",
+  "repo": "",
+  "homepage": "",
+  "license": "MIT",
+  "minHubVersion": "0.1.0",
+  "timeoutMs": 8000,
+  "runtime": {
+    "command": "node",
+    "args": ["backend/index.mjs"]
+  },
+  "permissions": ["storage"],
+  "settings": [
+    {
+      "key": "title",
+      "type": "text",
+      "label": "Заголовок панели",
+      "description": "Показывается в приветственном блоке модуля.",
+      "default": "Мой проект",
+      "placeholder": "Название раздела",
+      "maxLength": 80
+    },
+    {
+      "key": "show_counter",
+      "type": "toggle",
+      "label": "Показывать счётчик записей",
+      "description": "Первый пример переключателя в настройках.",
+      "default": true
+    },
+    {
+      "key": "items_limit",
+      "type": "range",
+      "label": "Записей на панели",
+      "description": "Сколько последних записей показывать в списке.",
+      "default": 5,
+      "min": 2,
+      "max": 10,
+      "step": 1,
+      "unit": "шт."
+    },
+    {
+      "key": "mood",
+      "type": "select",
+      "label": "Настроение",
+      "description": "Пример выпадающего списка. Значение приходит в backend и влияет на подсказку.",
+      "default": "calm",
+      "options": [
+        { "value": "calm", "label": "Спокойное" },
+        { "value": "focus", "label": "Рабочий настрой" },
+        { "value": "creative", "label": "Творческое" }
+      ]
+    }
+  ],
+  "actions": [
+    {
+      "id": "add_item",
+      "label": "Добавить запись",
+      "description": "Пример действия с формой и обязательным полем.",
+      "icon": "plus",
+      "style": "primary",
+      "inputs": [
+        {
+          "key": "text",
+          "type": "textarea",
+          "label": "Текст записи",
+          "placeholder": "Например: идея для следующего модуля…",
+          "required": true,
+          "rows": 3,
+          "maxLength": 500
+        }
+      ]
+    },
+    {
+      "id": "clear_items",
+      "label": "Очистить записи",
+      "description": "Пример опасного действия с подтверждением.",
+      "icon": "trash-2",
+      "style": "danger",
+      "confirm": "Удалить все записи модуля? Это действие нельзя отменить."
+    }
+  ]
+}

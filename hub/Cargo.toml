@@ -1,0 +1,39 @@
+[package]
+name = "dopehub"
+version = "0.1.0"
+edition = "2021"
+description = "DopeHub — лёгкий модульный хаб с обновлениями из GitHub"
+license = "MIT"
+default-run = "DopeHub"
+
+[[bin]]
+name = "DopeHub"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+open = "5"
+parking_lot = "0.12"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tao = "0.38.0"
+ureq = { version = "2.12.1", default-features = false, features = ["tls", "gzip"] }
+wry = "0.58.2"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile = "3"

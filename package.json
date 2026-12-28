@@ -1,0 +1,23 @@
+{
+  "name": "dopehub-repo",
+  "private": true,
+  "version": "0.1.0",
+  "description": "DopeHub — модульный хаб для Windows",
+  "type": "module",
+  "scripts": {
+    "ui:install": "npm --prefix ui install",
+    "ui:build": "npm --prefix ui run build",
+    "modules:bundle": "node scripts/package-modules.mjs --bundled",
+    "modules:release": "node scripts/package-modules.mjs",
+    "smoke": "node scripts/smoke-modules.mjs",
+    "test:ui": "node tests/ui/dom-smoke.mjs",
+    "build": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1",
+    "dev": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev.ps1",
+    "test": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test.ps1",
+    "package:module": "node scripts/package-module.mjs"
+  },
+  "devDependencies": {
+    "fflate": "0.8.2",
+    "jsdom": "31.3.0"
+  }
+}

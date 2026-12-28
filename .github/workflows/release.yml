@@ -1,0 +1,74 @@
+name: Release DopeHub
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            ui/package-lock.json
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install dependencies
+        run: |
+          npm ci --no-audit --no-fund
+          npm ci --prefix ui --no-audit --no-fund
+
+      - name: Build UI and bundled modules
+        run: |
+          npm --prefix ui run build
+          node scripts/package-modules.mjs --bundled
+
+      - name: Run tests
+        run: |
+          npm run test:ui
+          cargo test -p dopehub
+          node scripts/smoke-modules.mjs
+
+      - name: Build release executable
+        run: cargo build --release -p dopehub
+
+      - name: Check tag matches Cargo.toml version
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path hub/Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
+          $tag = "${{ github.ref_name }}".TrimStart("v")
+          if ($version -ne $tag) { Write-Error "Tag $tag does not match hub/Cargo.toml version $version"; exit 1 }
+          Write-Host "Version: $version"
+
+      - name: Assemble release artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/DopeHub.exe dist/DopeHub.exe -Force
+          node scripts/package-modules.mjs
+          node scripts/package-release.mjs
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/DopeHub.exe
+            dist/DopeHub-*-portable.zip
+            dist/DopeHub-*-setup.zip
+            dist/SHA256SUMS.txt
+            dist/modules/*/*.dhmod
+            dist/modules/*/SHA256SUMS.txt
+          generate_release_notes: true
+          fail_on_unmatched_files: true
